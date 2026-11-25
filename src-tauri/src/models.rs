@@ -1,0 +1,162 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Category {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+    pub is_system: bool,
+    pub sort_order: i64,
+    pub app_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub id: i64,
+    pub app_key: String,
+    pub exe_name: String,
+    pub display_name: String,
+    pub custom_alias: Option<String>,
+    pub effective_name: String,
+    pub exe_path: Option<String>,
+    pub icon_base64: Option<String>,
+    pub category_id: i64,
+    pub category_name: String,
+    pub category_color: String,
+    pub is_ignored: bool,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+    pub total_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryStat {
+    pub category_id: i64,
+    pub name: String,
+    pub color: String,
+    pub duration_seconds: i64,
+    pub percentage: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStat {
+    pub app_id: i64,
+    pub app_key: String,
+    pub name: String,
+    pub display_name: String,
+    pub custom_alias: Option<String>,
+    pub exe_name: String,
+    pub icon_base64: Option<String>,
+    pub category_id: i64,
+    pub category_name: String,
+    pub category_color: String,
+    pub duration_seconds: i64,
+    pub percentage: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeStats {
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub total_seconds: i64,
+    pub by_category: Vec<CategoryStat>,
+    pub by_app: Vec<AppStat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineSegment {
+    pub id: i64,
+    pub app_id: i64,
+    pub app_key: String,
+    pub app_name: String,
+    pub exe_name: String,
+    pub icon_base64: Option<String>,
+    pub category_id: i64,
+    pub category_name: String,
+    pub category_color: String,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub duration_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub idle_threshold_minutes: u32,
+    pub show_tray_icon: bool,
+    pub theme: String,
+    pub autostart: bool,
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackingStatus {
+    pub is_paused: bool,
+    pub resume_at_ts: Option<i64>,
+    pub current_app_name: Option<String>,
+    pub current_app_key: Option<String>,
+    pub is_idle: bool,
+    pub is_locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteRangePreview {
+    pub affected_segments: i64,
+    pub deleted_segments: i64,
+    pub trimmed_segments: i64,
+    pub split_segments: i64,
+    pub total_removed_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetDirCheck {
+    pub target_dir: String,
+    pub is_same_as_current: bool,
+    pub has_existing_db: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrateMode {
+    Move,
+    LoadExisting,
+    Overwrite,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatinaImportPreview {
+    pub source_path: String,
+    pub total_rows: usize,
+    pub valid_segments: usize,
+    pub skipped_short_or_invalid: usize,
+    pub overlapping_or_duplicate: usize,
+    pub importable_segments: usize,
+    pub anonymous_rows: usize,
+    pub unique_apps: usize,
+    pub new_apps: usize,
+    pub new_categories: Vec<String>,
+    pub total_duration_seconds: i64,
+    pub min_ts: Option<i64>,
+    pub max_ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatinaImportResult {
+    pub imported_segments: usize,
+    pub skipped_short_or_invalid: usize,
+    pub skipped_overlapping_or_duplicate: usize,
+    pub created_apps: usize,
+    pub created_categories: usize,
+    pub imported_duration_seconds: i64,
+}

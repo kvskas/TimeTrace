@@ -1,0 +1,27 @@
+# Dependencies
+node_modules
+
+# Frontend build outputs
+dist
+dist-ssr
+*.local
+
+# Rust / Tauri build outputs
+src-tauri/target
+src-tauri/gen
+
+# Release installers (upload to GitHub Releases instead)
+release/
+
+# Local notes, databases, and temp files
+PROJECT_ARCHIVE.md
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+.tmp/
+
+# OS files
+.DS_Store
+Thumbs.db

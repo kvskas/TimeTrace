@@ -1,0 +1,134 @@
+export interface Category {
+  id: number;
+  name: string;
+  color: string;
+  isSystem: boolean;
+  sortOrder: number;
+  appCount: number;
+}
+
+export interface AppInfo {
+  id: number;
+  appKey: string;
+  exeName: string;
+  displayName: string;
+  customAlias: string | null;
+  effectiveName: string;
+  exePath: string | null;
+  iconBase64: string | null;
+  categoryId: number;
+  categoryName: string;
+  categoryColor: string;
+  isIgnored: boolean;
+  totalSeconds: number;
+}
+
+export interface CategoryStatItem {
+  categoryId: number;
+  name: string;
+  color: string;
+  durationSeconds: number;
+  percentage: number;
+}
+
+export interface AppStatItem {
+  appId: number;
+  appKey: string;
+  name: string;
+  exeName: string;
+  iconBase64: string | null;
+  categoryId: number;
+  categoryName: string;
+  categoryColor: string;
+  durationSeconds: number;
+  percentage: number;
+}
+
+export interface HomeStats {
+  startTs: number;
+  endTs: number;
+  totalSeconds: number;
+  byCategory: CategoryStatItem[];
+  byApp: AppStatItem[];
+}
+
+export interface TimelineSegment {
+  id: number;
+  appId: number;
+  appKey: string;
+  appName: string;
+  exeName: string;
+  iconBase64: string | null;
+  categoryId: number;
+  categoryName: string;
+  categoryColor: string;
+  startTs: number;
+  endTs: number;
+  durationSeconds: number;
+}
+
+export interface AppSettings {
+  idleThresholdMinutes: number;
+  showTrayIcon: boolean;
+  theme: "system" | "light" | "dark";
+  autostart: boolean;
+  dataDir: string;
+}
+
+export interface TrackingStatus {
+  isPaused: boolean;
+  resumeAtTs: number | null;
+  currentAppName: string | null;
+  currentAppKey: string | null;
+  isIdle: boolean;
+  isLocked: boolean;
+}
+
+export interface DeleteRangePreview {
+  affectedSegments: number;
+  deletedSegments: number;
+  trimmedSegments: number;
+  splitSegments: number;
+  totalRemovedSeconds: number;
+}
+
+export interface TargetDirCheck {
+  targetDir: string;
+  isSameAsCurrent: boolean;
+  hasExistingDb: boolean;
+}
+
+export type MigrateMode = "move" | "load_existing" | "overwrite";
+
+export type NavPage = "home" | "timeline" | "categories" | "settings";
+
+export interface DeleteRangePreset {
+  startTs: number;
+  endTs: number;
+  appId?: number;
+}
+
+export interface PatinaImportPreview {
+  sourcePath: string;
+  totalRows: number;
+  validSegments: number;
+  skippedShortOrInvalid: number;
+  overlappingOrDuplicate: number;
+  importableSegments: number;
+  anonymousRows: number;
+  uniqueApps: number;
+  newApps: number;
+  newCategories: string[];
+  totalDurationSeconds: number;
+  minTs: number | null;
+  maxTs: number | null;
+}
+
+export interface PatinaImportResult {
+  importedSegments: number;
+  skippedShortOrInvalid: number;
+  skippedOverlappingOrDuplicate: number;
+  createdApps: number;
+  createdCategories: number;
+  importedDurationSeconds: number;
+}

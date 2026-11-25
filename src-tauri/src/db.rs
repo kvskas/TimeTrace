@@ -1,0 +1,1269 @@
+use crate::bootstrap;
+use crate::models::{
+    AppInfo, AppSettings, AppStat, Category, CategoryStat, DeleteRangePreview, HomeStats,
+    MigrateMode, PatinaImportPreview, PatinaImportResult, TargetDirCheck, TimelineSegment,
+};
+use crate::patina_import;
+use chrono::{Local, TimeZone, Utc};
+use parking_lot::Mutex;
+use rusqlite::{backup::Backup, params, Connection, OptionalExtension};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const DB_FILENAME: &str = "timetrace.db";
+pub const UNCATEGORIZED_NAME: &str = "未分类";
+pub const UNCATEGORIZED_COLOR: &str = "#94A3B8";
+
+pub struct Database {
+    inner: Mutex<DbInner>,
+}
+
+struct DbInner {
+    conn: Connection,
+    data_dir: PathBuf,
+    uncategorized_id: i64,
+}
+
+impl Database {
+    pub fn open(data_dir: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&data_dir)
+            .map_err(|e| format!("Failed to create data directory {:?}: {}", data_dir, e))?;
+        let db_path = data_dir.join(DB_FILENAME);
+        let conn = open_connection(&db_path)?;
+        let uncategorized_id = init_schema(&conn)?;
+        Ok(Self {
+            inner: Mutex::new(DbInner {
+                conn,
+                data_dir,
+                uncategorized_id,
+            }),
+        })
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.inner.lock().data_dir.clone()
+    }
+
+    #[allow(dead_code)]
+    pub fn db_path(&self) -> PathBuf {
+        self.inner.lock().data_dir.join(DB_FILENAME)
+    }
+
+    pub fn checkpoint(&self) -> Result<(), String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .map_err(|e| format!("WAL checkpoint failed: {}", e))
+    }
+
+    pub fn checkpoint_truncate(&self) -> Result<(), String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| format!("WAL truncate checkpoint failed: {}", e))
+    }
+
+    /// Upsert an application record and return (app_id, is_ignored).
+    pub fn upsert_app(
+        &self,
+        app_key: &str,
+        exe_name: &str,
+        display_name: &str,
+        exe_path: Option<&str>,
+        icon_base64: Option<&str>,
+        now_ts: i64,
+    ) -> Result<(i64, bool), String> {
+        let inner = self.inner.lock();
+        let existing: Option<(i64, bool, Option<String>, String)> = inner
+            .conn
+            .query_row(
+                "SELECT id, is_ignored, icon_base64, display_name FROM apps WHERE app_key = ?1",
+                params![app_key],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Query app failed: {}", e))?;
+
+        if let Some((id, is_ignored, existing_icon, existing_display)) = existing {
+            let next_icon = if existing_icon.is_none() {
+                icon_base64
+            } else {
+                None
+            };
+            let next_display = if existing_display.is_empty() && !display_name.is_empty() {
+                display_name
+            } else {
+                &existing_display
+            };
+            if let Some(icon) = next_icon {
+                inner
+                    .conn
+                    .execute(
+                        "UPDATE apps SET exe_path = COALESCE(?1, exe_path), icon_base64 = ?2, display_name = ?3, last_seen_at = ?4 WHERE id = ?5",
+                        params![exe_path, icon, next_display, now_ts, id],
+                    )
+                    .map_err(|e| format!("Update app failed: {}", e))?;
+            } else {
+                inner
+                    .conn
+                    .execute(
+                        "UPDATE apps SET exe_path = COALESCE(?1, exe_path), display_name = ?2, last_seen_at = ?3 WHERE id = ?4",
+                        params![exe_path, next_display, now_ts, id],
+                    )
+                    .map_err(|e| format!("Update app failed: {}", e))?;
+            }
+            return Ok((id, is_ignored));
+        }
+
+        inner
+            .conn
+            .execute(
+                "INSERT INTO apps (app_key, exe_name, display_name, exe_path, icon_base64, category_id, is_ignored, first_seen_at, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)",
+                params![
+                    app_key,
+                    exe_name,
+                    display_name,
+                    exe_path,
+                    icon_base64,
+                    inner.uncategorized_id,
+                    now_ts
+                ],
+            )
+            .map_err(|e| format!("Insert app failed: {}", e))?;
+
+        let id = inner.conn.last_insert_rowid();
+        Ok((id, false))
+    }
+
+    pub fn is_app_ignored(&self, app_id: i64) -> Result<bool, String> {
+        let inner = self.inner.lock();
+        let val: Option<i64> = inner
+            .conn
+            .query_row(
+                "SELECT is_ignored FROM apps WHERE id = ?1",
+                params![app_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Query is_ignored failed: {}", e))?;
+        Ok(val.unwrap_or(0) != 0)
+    }
+
+    /// Insert a new active segment and return its row id.
+    pub fn insert_segment(&self, app_id: i64, start_ts: i64, end_ts: i64) -> Result<i64, String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute(
+                "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
+                params![app_id, start_ts, end_ts.max(start_ts)],
+            )
+            .map_err(|e| format!("Insert segment failed: {}", e))?;
+        Ok(inner.conn.last_insert_rowid())
+    }
+
+    /// Update the end timestamp of an active segment.
+    pub fn update_segment_end(&self, segment_id: i64, end_ts: i64) -> Result<(), String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute(
+                "UPDATE usage_segments SET end_ts = MAX(start_ts, ?1) WHERE id = ?2",
+                params![end_ts, segment_id],
+            )
+            .map_err(|e| format!("Update segment failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Delete a segment (used when < 1s jitter or idle rollback makes duration < 1s).
+    pub fn delete_segment(&self, segment_id: i64) -> Result<(), String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute("DELETE FROM usage_segments WHERE id = ?1", params![segment_id])
+            .map_err(|e| format!("Delete segment failed: {}", e))?;
+        Ok(())
+    }
+
+    // ==================== Settings ====================
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Get setting {} failed: {}", key, e))
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(|e| format!("Set setting {} failed: {}", key, e))?;
+        Ok(())
+    }
+
+    pub fn get_settings(&self, autostart_actual: bool) -> Result<AppSettings, String> {
+        let idle = self
+            .get_setting("idle_threshold_minutes")?
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(5)
+            .clamp(1, 60);
+        let show_tray_icon = self
+            .get_setting("show_tray_icon")?
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let theme = self
+            .get_setting("theme")?
+            .filter(|v| matches!(v.as_str(), "system" | "light" | "dark"))
+            .unwrap_or_else(|| "system".to_string());
+        let data_dir = self.data_dir().to_string_lossy().to_string();
+
+        Ok(AppSettings {
+            idle_threshold_minutes: idle,
+            show_tray_icon,
+            theme,
+            autostart: autostart_actual,
+            data_dir,
+        })
+    }
+
+    // ==================== Categories ====================
+
+    pub fn list_categories(&self) -> Result<Vec<Category>, String> {
+        let inner = self.inner.lock();
+        let mut stmt = inner
+            .conn
+            .prepare(
+                "SELECT c.id, c.name, c.color, c.is_system, c.sort_order,
+                        (SELECT COUNT(*) FROM apps a WHERE a.category_id = c.id AND a.is_ignored = 0) AS app_count
+                 FROM categories c
+                 ORDER BY c.is_system ASC, c.sort_order ASC, c.id ASC",
+            )
+            .map_err(|e| format!("Prepare list_categories failed: {}", e))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Category {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    color: row.get(2)?,
+                    is_system: row.get::<_, i64>(3)? != 0,
+                    sort_order: row.get(4)?,
+                    app_count: row.get(5)?,
+                })
+            })
+            .map_err(|e| format!("Query categories failed: {}", e))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("Row read failed: {}", e))?);
+        }
+        Ok(list)
+    }
+
+    pub fn create_category(&self, name: &str, color: &str) -> Result<Category, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("分类名称不能为空".to_string());
+        }
+        let inner = self.inner.lock();
+        let max_order: i64 = inner
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), 0) FROM categories WHERE is_system = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let now = Utc::now().timestamp();
+        inner
+            .conn
+            .execute(
+                "INSERT INTO categories (name, color, is_system, sort_order, created_at) VALUES (?1, ?2, 0, ?3, ?4)",
+                params![trimmed, color, max_order + 1, now],
+            )
+            .map_err(|e| {
+                if e.to_string().contains("UNIQUE") {
+                    "分类名称已存在".to_string()
+                } else {
+                    format!("创建分类失败: {}", e)
+                }
+            })?;
+        let id = inner.conn.last_insert_rowid();
+        Ok(Category {
+            id,
+            name: trimmed.to_string(),
+            color: color.to_string(),
+            is_system: false,
+            sort_order: max_order + 1,
+            app_count: 0,
+        })
+    }
+
+    pub fn update_category(&self, id: i64, name: &str, color: &str) -> Result<(), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("分类名称不能为空".to_string());
+        }
+        let inner = self.inner.lock();
+        let is_system: i64 = inner
+            .conn
+            .query_row(
+                "SELECT is_system FROM categories WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|_| "分类不存在".to_string())?;
+
+        if is_system != 0 {
+            // System category ("未分类") allows color customization, keeps name stable
+            inner
+                .conn
+                .execute(
+                    "UPDATE categories SET color = ?1 WHERE id = ?2",
+                    params![color, id],
+                )
+                .map_err(|e| format!("更新分类颜色失败: {}", e))?;
+        } else {
+            inner
+                .conn
+                .execute(
+                    "UPDATE categories SET name = ?1, color = ?2 WHERE id = ?3",
+                    params![trimmed, color, id],
+                )
+                .map_err(|e| {
+                    if e.to_string().contains("UNIQUE") {
+                        "分类名称已存在".to_string()
+                    } else {
+                        format!("更新分类失败: {}", e)
+                    }
+                })?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_category(&self, id: i64) -> Result<(), String> {
+        let mut inner = self.inner.lock();
+        let is_system: i64 = inner
+            .conn
+            .query_row(
+                "SELECT is_system FROM categories WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(|_| "分类不存在".to_string())?;
+        if is_system != 0 {
+            return Err("系统默认「未分类」不可删除".to_string());
+        }
+        let uncat_id = inner.uncategorized_id;
+        let tx = inner
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin tx failed: {}", e))?;
+        tx.execute(
+            "UPDATE apps SET category_id = ?1 WHERE category_id = ?2",
+            params![uncat_id, id],
+        )
+        .map_err(|e| format!("Reassign apps failed: {}", e))?;
+        tx.execute("DELETE FROM categories WHERE id = ?1", params![id])
+            .map_err(|e| format!("Delete category failed: {}", e))?;
+        tx.commit().map_err(|e| format!("Commit tx failed: {}", e))?;
+        Ok(())
+    }
+
+    // ==================== Apps ====================
+
+    pub fn list_apps(&self, include_ignored: bool) -> Result<Vec<AppInfo>, String> {
+        let inner = self.inner.lock();
+        let sql = if include_ignored {
+            "SELECT a.id, a.app_key, a.exe_name, a.display_name, a.custom_alias, a.exe_path,
+                    a.icon_base64, a.category_id, c.name, c.color, a.is_ignored,
+                    a.first_seen_at, a.last_seen_at,
+                    COALESCE((SELECT SUM(MAX(0, s.end_ts - s.start_ts)) FROM usage_segments s WHERE s.app_id = a.id), 0) AS total_seconds
+             FROM apps a
+             JOIN categories c ON c.id = a.category_id
+             ORDER BY total_seconds DESC, a.last_seen_at DESC"
+        } else {
+            "SELECT a.id, a.app_key, a.exe_name, a.display_name, a.custom_alias, a.exe_path,
+                    a.icon_base64, a.category_id, c.name, c.color, a.is_ignored,
+                    a.first_seen_at, a.last_seen_at,
+                    COALESCE((SELECT SUM(MAX(0, s.end_ts - s.start_ts)) FROM usage_segments s WHERE s.app_id = a.id), 0) AS total_seconds
+             FROM apps a
+             JOIN categories c ON c.id = a.category_id
+             WHERE a.is_ignored = 0
+             ORDER BY total_seconds DESC, a.last_seen_at DESC"
+        };
+
+        let mut stmt = inner
+            .conn
+            .prepare(sql)
+            .map_err(|e| format!("Prepare list_apps failed: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let display_name: String = row.get(3)?;
+                let custom_alias: Option<String> = row.get(4)?;
+                let effective_name = custom_alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&display_name)
+                    .to_string();
+                Ok(AppInfo {
+                    id: row.get(0)?,
+                    app_key: row.get(1)?,
+                    exe_name: row.get(2)?,
+                    display_name,
+                    custom_alias,
+                    effective_name,
+                    exe_path: row.get(5)?,
+                    icon_base64: row.get(6)?,
+                    category_id: row.get(7)?,
+                    category_name: row.get(8)?,
+                    category_color: row.get(9)?,
+                    is_ignored: row.get::<_, i64>(10)? != 0,
+                    first_seen_at: row.get(11)?,
+                    last_seen_at: row.get(12)?,
+                    total_seconds: row.get(13)?,
+                })
+            })
+            .map_err(|e| format!("Query apps failed: {}", e))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("Row read failed: {}", e))?);
+        }
+        Ok(list)
+    }
+
+    pub fn assign_app_category(&self, app_ids: &[i64], category_id: i64) -> Result<(), String> {
+        if app_ids.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock();
+        let exists: Option<i64> = inner
+            .conn
+            .query_row(
+                "SELECT id FROM categories WHERE id = ?1",
+                params![category_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Check category failed: {}", e))?;
+        if exists.is_none() {
+            return Err("目标分类不存在".to_string());
+        }
+
+        let tx = inner
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin tx failed: {}", e))?;
+        for &app_id in app_ids {
+            tx.execute(
+                "UPDATE apps SET category_id = ?1 WHERE id = ?2",
+                params![category_id, app_id],
+            )
+            .map_err(|e| format!("Update app category failed: {}", e))?;
+        }
+        tx.commit().map_err(|e| format!("Commit tx failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn set_app_alias(&self, app_id: i64, alias: Option<&str>) -> Result<(), String> {
+        let cleaned = alias.map(str::trim).filter(|s| !s.is_empty());
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute(
+                "UPDATE apps SET custom_alias = ?1 WHERE id = ?2",
+                params![cleaned, app_id],
+            )
+            .map_err(|e| format!("Update alias failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn set_app_ignored(&self, app_id: i64, ignored: bool) -> Result<(), String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute(
+                "UPDATE apps SET is_ignored = ?1 WHERE id = ?2",
+                params![if ignored { 1 } else { 0 }, app_id],
+            )
+            .map_err(|e| format!("Update ignored failed: {}", e))?;
+        Ok(())
+    }
+
+    /// Add an executable name manually to ignore list (creates app record if absent).
+    pub fn add_ignored_app_by_key(&self, exe_or_key: &str) -> Result<i64, String> {
+        let raw = exe_or_key.trim();
+        if raw.is_empty() {
+            return Err("应用进程名不能为空".to_string());
+        }
+        let normalized_key = if raw.to_lowercase().starts_with("uwp:") {
+            raw.to_lowercase()
+        } else {
+            let lower = raw.to_lowercase();
+            if lower.ends_with(".exe") {
+                lower
+            } else {
+                format!("{}.exe", lower)
+            }
+        };
+        let display_name = normalized_key
+            .trim_end_matches(".exe")
+            .to_string();
+        let now = Utc::now().timestamp();
+        let (app_id, _) = self.upsert_app(
+            &normalized_key,
+            &normalized_key,
+            &display_name,
+            None,
+            None,
+            now,
+        )?;
+        self.set_app_ignored(app_id, true)?;
+        Ok(app_id)
+    }
+
+    // ==================== Statistics & Timeline ====================
+
+    /// Natural-boundary clipped statistics for [start_ts, end_ts).
+    pub fn get_home_stats(&self, start_ts: i64, end_ts: i64) -> Result<HomeStats, String> {
+        if end_ts <= start_ts {
+            return Ok(HomeStats {
+                start_ts,
+                end_ts,
+                total_seconds: 0,
+                by_category: Vec::new(),
+                by_app: Vec::new(),
+            });
+        }
+
+        let inner = self.inner.lock();
+        let mut stmt = inner
+            .conn
+            .prepare(
+                "SELECT a.id, a.app_key, a.exe_name, a.display_name, a.custom_alias, a.icon_base64,
+                        c.id, c.name, c.color,
+                        SUM(MIN(s.end_ts, ?2) - MAX(s.start_ts, ?1)) AS dur
+                 FROM usage_segments s
+                 JOIN apps a ON a.id = s.app_id
+                 JOIN categories c ON c.id = a.category_id
+                 WHERE a.is_ignored = 0
+                   AND s.end_ts > ?1
+                   AND s.start_ts < ?2
+                 GROUP BY a.id
+                 HAVING dur > 0
+                 ORDER BY dur DESC",
+            )
+            .map_err(|e| format!("Prepare get_home_stats failed: {}", e))?;
+
+        struct RawAppRow {
+            app_id: i64,
+            app_key: String,
+            exe_name: String,
+            display_name: String,
+            custom_alias: Option<String>,
+            icon_base64: Option<String>,
+            category_id: i64,
+            category_name: String,
+            category_color: String,
+            duration: i64,
+        }
+
+        let rows = stmt
+            .query_map(params![start_ts, end_ts], |row| {
+                Ok(RawAppRow {
+                    app_id: row.get(0)?,
+                    app_key: row.get(1)?,
+                    exe_name: row.get(2)?,
+                    display_name: row.get(3)?,
+                    custom_alias: row.get(4)?,
+                    icon_base64: row.get(5)?,
+                    category_id: row.get(6)?,
+                    category_name: row.get(7)?,
+                    category_color: row.get(8)?,
+                    duration: row.get(9)?,
+                })
+            })
+            .map_err(|e| format!("Query get_home_stats failed: {}", e))?;
+
+        let mut raw_apps = Vec::new();
+        let mut total_seconds: i64 = 0;
+        let mut cat_map: HashMap<i64, (String, String, i64)> = HashMap::new();
+
+        for r in rows {
+            let item = r.map_err(|e| format!("Read stat row failed: {}", e))?;
+            total_seconds += item.duration;
+            cat_map
+                .entry(item.category_id)
+                .and_modify(|e| e.2 += item.duration)
+                .or_insert_with(|| {
+                    (
+                        item.category_name.clone(),
+                        item.category_color.clone(),
+                        item.duration,
+                    )
+                });
+            raw_apps.push(item);
+        }
+
+        let by_app = raw_apps
+            .into_iter()
+            .map(|r| {
+                let name = r
+                    .custom_alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&r.display_name)
+                    .to_string();
+                let pct = if total_seconds > 0 {
+                    (r.duration as f64 / total_seconds as f64) * 100.0
+                } else {
+                    0.0
+                };
+                AppStat {
+                    app_id: r.app_id,
+                    app_key: r.app_key,
+                    name,
+                    display_name: r.display_name,
+                    custom_alias: r.custom_alias,
+                    exe_name: r.exe_name,
+                    icon_base64: r.icon_base64,
+                    category_id: r.category_id,
+                    category_name: r.category_name,
+                    category_color: r.category_color,
+                    duration_seconds: r.duration,
+                    percentage: pct,
+                }
+            })
+            .collect();
+
+        let mut by_category: Vec<CategoryStat> = cat_map
+            .into_iter()
+            .map(|(cat_id, (name, color, dur))| {
+                let pct = if total_seconds > 0 {
+                    (dur as f64 / total_seconds as f64) * 100.0
+                } else {
+                    0.0
+                };
+                CategoryStat {
+                    category_id: cat_id,
+                    name,
+                    color,
+                    duration_seconds: dur,
+                    percentage: pct,
+                }
+            })
+            .collect();
+        by_category.sort_by(|a, b| b.duration_seconds.cmp(&a.duration_seconds));
+
+        Ok(HomeStats {
+            start_ts,
+            end_ts,
+            total_seconds,
+            by_category,
+            by_app,
+        })
+    }
+
+    /// Return clipped timeline segments for natural day [day_start_ts, day_end_ts).
+    pub fn get_timeline_segments(
+        &self,
+        day_start_ts: i64,
+        day_end_ts: i64,
+    ) -> Result<Vec<TimelineSegment>, String> {
+        if day_end_ts <= day_start_ts {
+            return Ok(Vec::new());
+        }
+        let inner = self.inner.lock();
+        let mut stmt = inner
+            .conn
+            .prepare(
+                "SELECT s.id, a.id, a.app_key, a.exe_name, a.display_name, a.custom_alias,
+                        a.icon_base64, c.id, c.name, c.color,
+                        MAX(s.start_ts, ?1) AS c_start,
+                        MIN(s.end_ts, ?2) AS c_end
+                 FROM usage_segments s
+                 JOIN apps a ON a.id = s.app_id
+                 JOIN categories c ON c.id = a.category_id
+                 WHERE a.is_ignored = 0
+                   AND s.end_ts > ?1
+                   AND s.start_ts < ?2
+                 ORDER BY c_start ASC, s.id ASC",
+            )
+            .map_err(|e| format!("Prepare get_timeline_segments failed: {}", e))?;
+
+        let rows = stmt
+            .query_map(params![day_start_ts, day_end_ts], |row| {
+                let display_name: String = row.get(4)?;
+                let custom_alias: Option<String> = row.get(5)?;
+                let app_name = custom_alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&display_name)
+                    .to_string();
+                let c_start: i64 = row.get(10)?;
+                let c_end: i64 = row.get(11)?;
+                Ok(TimelineSegment {
+                    id: row.get(0)?,
+                    app_id: row.get(1)?,
+                    app_key: row.get(2)?,
+                    exe_name: row.get(3)?,
+                    app_name,
+                    icon_base64: row.get(6)?,
+                    category_id: row.get(7)?,
+                    category_name: row.get(8)?,
+                    category_color: row.get(9)?,
+                    start_ts: c_start,
+                    end_ts: c_end,
+                    duration_seconds: (c_end - c_start).max(0),
+                })
+            })
+            .map_err(|e| format!("Query timeline failed: {}", e))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            let seg = r.map_err(|e| format!("Read timeline row failed: {}", e))?;
+            if seg.duration_seconds > 0 {
+                list.push(seg);
+            }
+        }
+        Ok(list)
+    }
+
+    // ==================== Delete / Trim Time Range ====================
+
+    pub fn preview_delete_range(
+        &self,
+        del_start: i64,
+        del_end: i64,
+        app_ids: Option<&[i64]>,
+    ) -> Result<DeleteRangePreview, String> {
+        if del_end <= del_start {
+            return Err("结束时间必须晚于开始时间".to_string());
+        }
+        let inner = self.inner.lock();
+        let rows = fetch_overlapping_segments(&inner.conn, del_start, del_end, app_ids)?;
+
+        let mut deleted_segments = 0i64;
+        let mut trimmed_segments = 0i64;
+        let mut split_segments = 0i64;
+        let mut total_removed_seconds = 0i64;
+
+        for (_id, _app_id, s, e) in &rows {
+            if *s >= del_start && *e <= del_end {
+                deleted_segments += 1;
+                total_removed_seconds += e - s;
+            } else if *s < del_start && *e > del_end {
+                split_segments += 1;
+                total_removed_seconds += del_end - del_start;
+            } else if *s < del_start && *e > del_start && *e <= del_end {
+                trimmed_segments += 1;
+                total_removed_seconds += e - del_start;
+            } else if *s >= del_start && *s < del_end && *e > del_end {
+                trimmed_segments += 1;
+                total_removed_seconds += del_end - s;
+            }
+        }
+
+        Ok(DeleteRangePreview {
+            affected_segments: rows.len() as i64,
+            deleted_segments,
+            trimmed_segments,
+            split_segments,
+            total_removed_seconds,
+        })
+    }
+
+    /// Physically delete/trim/split all segments intersecting [del_start, del_end).
+    pub fn execute_delete_range(
+        &self,
+        del_start: i64,
+        del_end: i64,
+        app_ids: Option<&[i64]>,
+    ) -> Result<DeleteRangePreview, String> {
+        if del_end <= del_start {
+            return Err("结束时间必须晚于开始时间".to_string());
+        }
+        let mut inner = self.inner.lock();
+        let rows = fetch_overlapping_segments(&inner.conn, del_start, del_end, app_ids)?;
+
+        let mut deleted_segments = 0i64;
+        let mut trimmed_segments = 0i64;
+        let mut split_segments = 0i64;
+        let mut total_removed_seconds = 0i64;
+
+        let tx = inner
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin delete tx failed: {}", e))?;
+
+        for (id, app_id, s, e) in &rows {
+            if *s >= del_start && *e <= del_end {
+                tx.execute("DELETE FROM usage_segments WHERE id = ?1", params![id])
+                    .map_err(|err| format!("Delete segment failed: {}", err))?;
+                deleted_segments += 1;
+                total_removed_seconds += e - s;
+            } else if *s < del_start && *e > del_end {
+                // Split into [s, del_start] and [del_end, e]
+                tx.execute(
+                    "UPDATE usage_segments SET end_ts = ?1 WHERE id = ?2",
+                    params![del_start, id],
+                )
+                .map_err(|err| format!("Split update failed: {}", err))?;
+                tx.execute(
+                    "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
+                    params![app_id, del_end, e],
+                )
+                .map_err(|err| format!("Split insert failed: {}", err))?;
+                split_segments += 1;
+                total_removed_seconds += del_end - del_start;
+            } else if *s < del_start && *e > del_start && *e <= del_end {
+                tx.execute(
+                    "UPDATE usage_segments SET end_ts = ?1 WHERE id = ?2",
+                    params![del_start, id],
+                )
+                .map_err(|err| format!("Trim right failed: {}", err))?;
+                trimmed_segments += 1;
+                total_removed_seconds += e - del_start;
+            } else if *s >= del_start && *s < del_end && *e > del_end {
+                tx.execute(
+                    "UPDATE usage_segments SET start_ts = ?1 WHERE id = ?2",
+                    params![del_end, id],
+                )
+                .map_err(|err| format!("Trim left failed: {}", err))?;
+                trimmed_segments += 1;
+                total_removed_seconds += del_end - s;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Commit delete tx failed: {}", e))?;
+        let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        Ok(DeleteRangePreview {
+            affected_segments: rows.len() as i64,
+            deleted_segments,
+            trimmed_segments,
+            split_segments,
+            total_removed_seconds,
+        })
+    }
+
+    // ==================== Export & Migration ====================
+
+    pub fn export_sqlite_backup(&self, dest_path: &Path) -> Result<(), String> {
+        let inner = self.inner.lock();
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create destination directory: {}", e))?;
+        }
+        let mut dst = Connection::open(dest_path)
+            .map_err(|e| format!("Failed to open backup destination {:?}: {}", dest_path, e))?;
+        {
+            let backup = Backup::new(&inner.conn, &mut dst)
+                .map_err(|e| format!("Failed to initialize SQLite backup: {}", e))?;
+            backup
+                .run_to_completion(100, Duration::from_millis(10), None)
+                .map_err(|e| format!("SQLite backup failed: {}", e))?;
+        }
+        let check: String = dst
+            .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+            .map_err(|e| format!("Backup integrity check failed: {}", e))?;
+        if check != "ok" {
+            return Err(format!("备份文件完整性校验失败: {}", check));
+        }
+        Ok(())
+    }
+
+    pub fn export_csv(
+        &self,
+        dest_path: &Path,
+        start_ts: Option<i64>,
+        end_ts: Option<i64>,
+    ) -> Result<usize, String> {
+        let inner = self.inner.lock();
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create CSV directory: {}", e))?;
+        }
+
+        let mut sql = String::from(
+            "SELECT s.start_ts, s.end_ts, a.display_name, a.custom_alias, a.exe_name, c.name
+             FROM usage_segments s
+             JOIN apps a ON a.id = s.app_id
+             JOIN categories c ON c.id = a.category_id
+             WHERE a.is_ignored = 0",
+        );
+        if let Some(st) = start_ts {
+            sql.push_str(&format!(" AND s.end_ts > {}", st));
+        }
+        if let Some(et) = end_ts {
+            sql.push_str(&format!(" AND s.start_ts < {}", et));
+        }
+        sql.push_str(" ORDER BY s.start_ts ASC");
+
+        let mut stmt = inner
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("Prepare export_csv failed: {}", e))?;
+
+        let mut file = fs::File::create(dest_path)
+            .map_err(|e| format!("Create CSV file failed: {}", e))?;
+        // Write UTF-8 BOM for Microsoft Excel compatibility
+        use std::io::Write;
+        file.write_all(&[0xEF, 0xBB, 0xBF])
+            .map_err(|e| format!("Write UTF-8 BOM failed: {}", e))?;
+
+        let mut wtr = csv::Writer::from_writer(file);
+        wtr.write_record([
+            "开始时间",
+            "结束时间",
+            "时长(秒)",
+            "应用名称",
+            "可执行文件",
+            "分类",
+        ])
+        .map_err(|e| format!("Write CSV header failed: {}", e))?;
+
+        let mut count = 0usize;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("Query CSV rows failed: {}", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("Read CSV row failed: {}", e))?
+        {
+            let raw_start: i64 = row.get(0).map_err(|e| e.to_string())?;
+            let raw_end: i64 = row.get(1).map_err(|e| e.to_string())?;
+            let s = start_ts.map_or(raw_start, |st| raw_start.max(st));
+            let e = end_ts.map_or(raw_end, |et| raw_end.min(et));
+            if e <= s {
+                continue;
+            }
+            let display_name: String = row.get(2).map_err(|e| e.to_string())?;
+            let alias: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+            let exe_name: String = row.get(4).map_err(|e| e.to_string())?;
+            let category_name: String = row.get(5).map_err(|e| e.to_string())?;
+            let app_name = alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&display_name);
+
+            let start_str = format_local_ts(s);
+            let end_str = format_local_ts(e);
+            wtr.write_record([
+                start_str.as_str(),
+                end_str.as_str(),
+                &(e - s).to_string(),
+                app_name,
+                exe_name.as_str(),
+                category_name.as_str(),
+            ])
+            .map_err(|err| format!("Write CSV record failed: {}", err))?;
+            count += 1;
+        }
+        wtr.flush().map_err(|e| format!("Flush CSV failed: {}", e))?;
+        Ok(count)
+    }
+
+    pub fn preview_patina_import(
+        &self,
+        source_path: &Path,
+        import_categories: bool,
+        skip_overlapping: bool,
+    ) -> Result<PatinaImportPreview, String> {
+        let inner = self.inner.lock();
+        patina_import::preview_patina_import(
+            &inner.conn,
+            inner.uncategorized_id,
+            source_path,
+            import_categories,
+            skip_overlapping,
+        )
+    }
+
+    pub fn execute_patina_import(
+        &self,
+        source_path: &Path,
+        import_categories: bool,
+        skip_overlapping: bool,
+    ) -> Result<PatinaImportResult, String> {
+        let inner = self.inner.lock();
+        patina_import::execute_patina_import(
+            &inner.conn,
+            inner.uncategorized_id,
+            source_path,
+            import_categories,
+            skip_overlapping,
+        )
+    }
+
+    pub fn check_target_data_dir(&self, target_dir: &Path) -> Result<TargetDirCheck, String> {
+        let current = self.data_dir();
+        let is_same = normalize_path_cmp(&current) == normalize_path_cmp(target_dir);
+        let has_existing_db = target_dir.join(DB_FILENAME).exists();
+        Ok(TargetDirCheck {
+            target_dir: target_dir.to_string_lossy().to_string(),
+            is_same_as_current: is_same,
+            has_existing_db,
+        })
+    }
+
+    /// Safely migrate or switch database directory.
+    /// Caller should pause/flush tracker before calling this.
+    pub fn migrate_data_dir(&self, target_dir: PathBuf, mode: MigrateMode) -> Result<String, String> {
+        let mut inner = self.inner.lock();
+        if normalize_path_cmp(&inner.data_dir) == normalize_path_cmp(&target_dir) {
+            return Ok(inner.data_dir.to_string_lossy().to_string());
+        }
+
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("无法创建目标目录 {:?}: {}", target_dir, e))?;
+        let target_db_path = target_dir.join(DB_FILENAME);
+
+        // Flush WAL before migration
+        let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        match mode {
+            MigrateMode::Move => {
+                if target_db_path.exists() {
+                    return Err("目标目录已存在数据库文件，请选择加载已有数据或覆盖".to_string());
+                }
+                backup_conn_to_path(&inner.conn, &target_db_path)?;
+            }
+            MigrateMode::Overwrite => {
+                // Remove stale WAL/SHM files in target if present
+                let _ = fs::remove_file(target_dir.join("timetrace.db-wal"));
+                let _ = fs::remove_file(target_dir.join("timetrace.db-shm"));
+                backup_conn_to_path(&inner.conn, &target_db_path)?;
+            }
+            MigrateMode::LoadExisting => {
+                if !target_db_path.exists() {
+                    return Err("目标目录不存在 timetrace.db 文件".to_string());
+                }
+            }
+        }
+
+        // Open and verify target database integrity
+        let new_conn = open_connection(&target_db_path)?;
+        let check: String = new_conn
+            .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+            .map_err(|e| format!("目标数据库完整性校验失败: {}", e))?;
+        if check != "ok" {
+            return Err(format!("目标数据库已损坏或格式无效: {}", check));
+        }
+        let new_uncat_id = init_schema(&new_conn)?;
+
+        // Persist bootstrap pointer before switching in-memory handle
+        bootstrap::save_data_dir(&target_dir)?;
+
+        inner.conn = new_conn;
+        inner.data_dir = target_dir.clone();
+        inner.uncategorized_id = new_uncat_id;
+
+        Ok(target_dir.to_string_lossy().to_string())
+    }
+}
+
+fn open_connection(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(path)
+        .map_err(|e| format!("Failed to open SQLite database {:?}: {}", path, e))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(|e| format!("Failed to configure SQLite PRAGMAs: {}", e))?;
+    Ok(conn)
+}
+
+fn init_schema(conn: &Connection) -> Result<i64, String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS categories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            color TEXT NOT NULL,
+            is_system INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS apps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            app_key TEXT NOT NULL UNIQUE,
+            exe_name TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            custom_alias TEXT,
+            exe_path TEXT,
+            icon_base64 TEXT,
+            category_id INTEGER NOT NULL REFERENCES categories(id),
+            is_ignored INTEGER NOT NULL DEFAULT 0,
+            first_seen_at INTEGER NOT NULL,
+            last_seen_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS usage_segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+            start_ts INTEGER NOT NULL,
+            end_ts INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_segments_time ON usage_segments(start_ts, end_ts);
+        CREATE INDEX IF NOT EXISTS idx_segments_app_time ON usage_segments(app_id, start_ts, end_ts);
+
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )
+    .map_err(|e| format!("Failed to initialize database schema: {}", e))?;
+
+    let now = Utc::now().timestamp();
+    let existing_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM categories", [], |row| row.get(0))
+        .unwrap_or(0);
+
+    if existing_count == 0 {
+        let defaults = [
+            ("工作/开发", "#3B82F6", 0, 1),
+            ("学习", "#10B981", 0, 2),
+            ("娱乐", "#F59E0B", 0, 3),
+            ("社交", "#EC4899", 0, 4),
+            ("工具", "#8B5CF6", 0, 5),
+            (UNCATEGORIZED_NAME, UNCATEGORIZED_COLOR, 1, 999),
+        ];
+        for (name, color, is_system, order) in defaults {
+            conn.execute(
+                "INSERT OR IGNORE INTO categories (name, color, is_system, sort_order, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, color, is_system, order, now],
+            )
+            .map_err(|e| format!("Seed default category failed: {}", e))?;
+        }
+    }
+
+    // Ensure system uncategorized category exists
+    let uncat_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM categories WHERE is_system = 1 LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Query system category failed: {}", e))?;
+
+    let uncat_id = match uncat_id {
+        Some(id) => id,
+        None => {
+            conn.execute(
+                "INSERT INTO categories (name, color, is_system, sort_order, created_at)
+                 VALUES (?1, ?2, 1, 999, ?3)",
+                params![UNCATEGORIZED_NAME, UNCATEGORIZED_COLOR, now],
+            )
+            .map_err(|e| format!("Create system category failed: {}", e))?;
+            conn.last_insert_rowid()
+        }
+    };
+
+    // Seed default settings
+    let default_settings = [
+        ("idle_threshold_minutes", "5"),
+        ("show_tray_icon", "true"),
+        ("theme", "system"),
+    ];
+    for (k, v) in default_settings {
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            params![k, v],
+        )
+        .map_err(|e| format!("Seed setting failed: {}", e))?;
+    }
+
+    Ok(uncat_id)
+}
+
+fn fetch_overlapping_segments(
+    conn: &Connection,
+    del_start: i64,
+    del_end: i64,
+    app_ids: Option<&[i64]>,
+) -> Result<Vec<(i64, i64, i64, i64)>, String> {
+    let mut sql = String::from(
+        "SELECT id, app_id, start_ts, end_ts FROM usage_segments
+         WHERE end_ts > ?1 AND start_ts < ?2",
+    );
+    if let Some(ids) = app_ids {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let id_list = ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        sql.push_str(&format!(" AND app_id IN ({})", id_list));
+    }
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("Prepare overlapping segments failed: {}", e))?;
+    let rows = stmt
+        .query_map(params![del_start, del_end], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .map_err(|e| format!("Query overlapping segments failed: {}", e))?;
+
+    let mut result = Vec::new();
+    for r in rows {
+        result.push(r.map_err(|e| format!("Read overlap row failed: {}", e))?);
+    }
+    Ok(result)
+}
+
+fn backup_conn_to_path(src: &Connection, dest_path: &Path) -> Result<(), String> {
+    let mut dst = Connection::open(dest_path)
+        .map_err(|e| format!("无法打开目标数据库 {:?}: {}", dest_path, e))?;
+    let backup = Backup::new(src, &mut dst)
+        .map_err(|e| format!("初始化数据库复制失败: {}", e))?;
+    backup
+        .run_to_completion(100, Duration::from_millis(10), None)
+        .map_err(|e| format!("复制数据库失败: {}", e))?;
+    Ok(())
+}
+
+fn format_local_ts(ts: i64) -> String {
+    match Local.timestamp_opt(ts, 0).single() {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+        None => ts.to_string(),
+    }
+}
+
+fn normalize_path_cmp(p: &Path) -> String {
+    p.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase()
+}
+

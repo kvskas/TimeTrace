@@ -1,0 +1,206 @@
+#[cfg(windows)]
+use std::collections::{HashMap, HashSet};
+
+#[cfg(windows)]
+use windows::core::Interface;
+#[cfg(windows)]
+use windows::Win32::Foundation::CloseHandle;
+#[cfg(windows)]
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+#[cfg(windows)]
+use windows::Win32::Media::Audio::{
+    eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDeviceEnumerator, MMDeviceEnumerator,
+};
+#[cfg(windows)]
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+#[cfg(windows)]
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+
+#[cfg(windows)]
+use crate::tracker::win32_app::get_process_exe_path;
+
+/// Minimum peak level threshold to treat audio as actively playing (excludes muted/silent sessions).
+const PEAK_THRESHOLD: f32 = 0.0005;
+
+/// Check whether the current foreground application itself (same PID, same exe path, or same process tree)
+/// is actively outputting non-silent audio via WASAPI.
+/// Background audio from other applications (e.g., music player while editor is foreground) returns false.
+#[cfg(windows)]
+pub fn is_foreground_app_playing_audio(fg_pid: u32, fg_exe_path: Option<&str>) -> bool {
+    if fg_pid == 0 {
+        return false;
+    }
+
+    unsafe {
+        // Ensure COM is initialized on this thread (safe to call repeatedly; RPC_E_CHANGED_MODE is fine)
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+        let enumerator: IMMDeviceEnumerator =
+            match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+                Ok(e) => e,
+                Err(_) => return false,
+            };
+
+        let device = match enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+
+        let manager: IAudioSessionManager2 = match device.Activate(CLSCTX_ALL, None) {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+
+        let session_enum = match manager.GetSessionEnumerator() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+
+        let count = match session_enum.GetCount() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+
+        let fg_exe_lower = fg_exe_path.map(|s| s.to_lowercase());
+        let mut active_audio_pids: Vec<u32> = Vec::new();
+
+        for i in 0..count {
+            let Ok(ctrl) = session_enum.GetSession(i) else {
+                continue;
+            };
+            let Ok(state) = ctrl.GetState() else {
+                continue;
+            };
+            if state != AudioSessionStateActive {
+                continue;
+            }
+            let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() else {
+                continue;
+            };
+            let peak = meter.GetPeakValue().unwrap_or(0.0);
+            if peak <= PEAK_THRESHOLD {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+
+            // 1. Direct PID match
+            if pid == fg_pid {
+                return true;
+            }
+
+            // 2. Same normalized exe path match (covers Chrome/Edge/Electron multi-process audio subprocesses)
+            if let Some(ref fg_path) = fg_exe_lower {
+                if let Some(audio_path) = get_process_exe_path(pid) {
+                    if audio_path.to_lowercase() == *fg_path {
+                        return true;
+                    }
+                }
+            }
+
+            active_audio_pids.push(pid);
+        }
+
+        if active_audio_pids.is_empty() {
+            return false;
+        }
+
+        // 3. Process-tree aggregation fallback (handles child/sibling helper processes)
+        let parent_map = build_parent_pid_map();
+        let fg_ancestors = collect_ancestors(fg_pid, &parent_map);
+        for apid in active_audio_pids {
+            if is_related_process(apid, fg_pid, &fg_ancestors, &parent_map) {
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+#[cfg(windows)]
+fn build_parent_pid_map() -> HashMap<u32, u32> {
+    let mut map = HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return map;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                map.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    map
+}
+
+#[cfg(windows)]
+fn collect_ancestors(pid: u32, parent_map: &HashMap<u32, u32>) -> HashSet<u32> {
+    let mut set = HashSet::new();
+    let mut cur = pid;
+    for _ in 0..6 {
+        set.insert(cur);
+        match parent_map.get(&cur).copied() {
+            Some(p) if p > 4 && p != cur && !set.contains(&p) => cur = p,
+            _ => break,
+        }
+    }
+    set
+}
+
+#[cfg(windows)]
+fn is_related_process(
+    audio_pid: u32,
+    fg_pid: u32,
+    fg_ancestors: &HashSet<u32>,
+    parent_map: &HashMap<u32, u32>,
+) -> bool {
+    let mut cur = audio_pid;
+    let mut visited = HashSet::new();
+    for _ in 0..6 {
+        if cur == fg_pid {
+            return true;
+        }
+        if cur != audio_pid && fg_ancestors.contains(&cur) {
+            // Avoid matching generic system shells like explorer.exe as common ancestor
+            if let Some(p) = get_process_exe_path(cur) {
+                let lower = p.to_lowercase();
+                if !lower.ends_with(r"\explorer.exe")
+                    && !lower.ends_with(r"\svchost.exe")
+                    && !lower.ends_with(r"\services.exe")
+                {
+                    return true;
+                }
+            }
+        }
+        visited.insert(cur);
+        match parent_map.get(&cur).copied() {
+            Some(p) if p > 4 && p != cur && !visited.contains(&p) => cur = p,
+            _ => break,
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_foreground_app_playing_audio(_fg_pid: u32, _fg_exe_path: Option<&str>) -> bool {
+    false
+}

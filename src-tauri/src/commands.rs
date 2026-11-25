@@ -1,0 +1,344 @@
+use crate::autostart;
+use crate::db::Database;
+use crate::models::{
+    AppInfo, AppSettings, Category, DeleteRangePreview, HomeStats, MigrateMode,
+    PatinaImportPreview, PatinaImportResult, TargetDirCheck, TimelineSegment, TrackingStatus,
+};
+use crate::tracker::TrackerController;
+use parking_lot::Mutex;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::menu::MenuItem;
+use tauri::{AppHandle, State, Wry};
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub tracker: Arc<TrackerController>,
+    pub tray_pause_item: Mutex<Option<MenuItem<Wry>>>,
+    pub allow_exit: Arc<AtomicBool>,
+}
+
+impl AppState {
+    pub fn update_tray_pause_label(&self, paused: bool) {
+        if let Some(item) = self.tray_pause_item.lock().as_ref() {
+            let label = if paused { "恢复记录" } else { "暂停记录" };
+            let _ = item.set_text(label);
+        }
+    }
+}
+
+// ==================== Home & Timeline ====================
+
+#[tauri::command]
+pub fn get_home_stats(
+    state: State<'_, AppState>,
+    start_ts: i64,
+    end_ts: i64,
+) -> Result<HomeStats, String> {
+    state.tracker.flush_now();
+    state.db.get_home_stats(start_ts, end_ts)
+}
+
+#[tauri::command]
+pub fn get_timeline_segments(
+    state: State<'_, AppState>,
+    day_start_ts: i64,
+    day_end_ts: i64,
+) -> Result<Vec<TimelineSegment>, String> {
+    state.tracker.flush_now();
+    state.db.get_timeline_segments(day_start_ts, day_end_ts)
+}
+
+// ==================== Categories ====================
+
+#[tauri::command]
+pub fn list_categories(state: State<'_, AppState>) -> Result<Vec<Category>, String> {
+    state.db.list_categories()
+}
+
+#[tauri::command]
+pub fn create_category(
+    state: State<'_, AppState>,
+    name: String,
+    color: String,
+) -> Result<Category, String> {
+    state.db.create_category(&name, &color)
+}
+
+#[tauri::command]
+pub fn update_category(
+    state: State<'_, AppState>,
+    id: i64,
+    name: String,
+    color: String,
+) -> Result<(), String> {
+    state.db.update_category(id, &name, &color)
+}
+
+#[tauri::command]
+pub fn delete_category(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    state.db.delete_category(id)
+}
+
+// ==================== Apps ====================
+
+#[tauri::command]
+pub fn list_apps(
+    state: State<'_, AppState>,
+    include_ignored: Option<bool>,
+) -> Result<Vec<AppInfo>, String> {
+    state.db.list_apps(include_ignored.unwrap_or(true))
+}
+
+#[tauri::command]
+pub fn assign_app_category(
+    state: State<'_, AppState>,
+    app_ids: Vec<i64>,
+    category_id: i64,
+) -> Result<(), String> {
+    state.db.assign_app_category(&app_ids, category_id)
+}
+
+#[tauri::command]
+pub fn set_app_alias(
+    state: State<'_, AppState>,
+    app_id: i64,
+    alias: Option<String>,
+) -> Result<(), String> {
+    let trimmed = alias.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    state.db.set_app_alias(app_id, trimmed)
+}
+
+#[tauri::command]
+pub fn set_app_ignored(
+    state: State<'_, AppState>,
+    app_id: i64,
+    ignored: bool,
+) -> Result<(), String> {
+    state.db.set_app_ignored(app_id, ignored)?;
+    if ignored {
+        state.tracker.flush_now();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn add_ignored_app_by_key(
+    state: State<'_, AppState>,
+    exe_or_key: String,
+) -> Result<i64, String> {
+    let id = state.db.add_ignored_app_by_key(&exe_or_key)?;
+    state.tracker.flush_now();
+    Ok(id)
+}
+
+// ==================== Tracking Control ====================
+
+#[tauri::command]
+pub fn get_tracking_status(state: State<'_, AppState>) -> TrackingStatus {
+    state.tracker.status()
+}
+
+#[tauri::command]
+pub fn set_tracking_paused(
+    state: State<'_, AppState>,
+    paused: bool,
+    auto_resume_minutes: Option<u32>,
+) -> TrackingStatus {
+    state.tracker.set_paused(paused, auto_resume_minutes);
+    state.update_tray_pause_label(paused);
+    state.tracker.status()
+}
+
+// ==================== Settings ====================
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    let autostart_actual = autostart::is_autostart_enabled();
+    state.db.get_settings(autostart_actual)
+}
+
+#[tauri::command]
+pub fn update_idle_threshold(
+    state: State<'_, AppState>,
+    minutes: u32,
+) -> Result<AppSettings, String> {
+    let clamped = minutes.clamp(1, 60);
+    state
+        .db
+        .set_setting("idle_threshold_minutes", &clamped.to_string())?;
+    state.tracker.set_idle_threshold_minutes(clamped);
+    let autostart_actual = autostart::is_autostart_enabled();
+    state.db.get_settings(autostart_actual)
+}
+
+#[tauri::command]
+pub fn update_theme(state: State<'_, AppState>, theme: String) -> Result<AppSettings, String> {
+    let valid = match theme.as_str() {
+        "light" | "dark" | "system" => theme,
+        _ => "system".to_string(),
+    };
+    state.db.set_setting("theme", &valid)?;
+    let autostart_actual = autostart::is_autostart_enabled();
+    state.db.get_settings(autostart_actual)
+}
+
+#[tauri::command]
+pub fn set_tray_visible(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    visible: bool,
+) -> Result<AppSettings, String> {
+    state
+        .db
+        .set_setting("show_tray_icon", if visible { "true" } else { "false" })?;
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_visible(visible);
+    }
+    let autostart_actual = autostart::is_autostart_enabled();
+    state.db.get_settings(autostart_actual)
+}
+
+#[tauri::command]
+pub fn set_autostart(state: State<'_, AppState>, enabled: bool) -> Result<AppSettings, String> {
+    autostart::set_autostart_enabled(enabled)?;
+    let autostart_actual = autostart::is_autostart_enabled();
+    state.db.get_settings(autostart_actual)
+}
+
+// ==================== Delete Range ====================
+
+#[tauri::command]
+pub fn preview_delete_range(
+    state: State<'_, AppState>,
+    start_ts: i64,
+    end_ts: i64,
+    app_ids: Option<Vec<i64>>,
+) -> Result<DeleteRangePreview, String> {
+    state.tracker.flush_now();
+    state
+        .db
+        .preview_delete_range(start_ts, end_ts, app_ids.as_deref())
+}
+
+#[tauri::command]
+pub fn execute_delete_range(
+    state: State<'_, AppState>,
+    start_ts: i64,
+    end_ts: i64,
+    app_ids: Option<Vec<i64>>,
+) -> Result<DeleteRangePreview, String> {
+    state.tracker.flush_now();
+    let res = state
+        .db
+        .execute_delete_range(start_ts, end_ts, app_ids.as_deref())?;
+    let _ = state.db.checkpoint();
+    Ok(res)
+}
+
+// ==================== Data Dir & Export ====================
+
+#[tauri::command]
+pub fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.db.data_dir();
+    #[cfg(windows)]
+    {
+        Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("无法打开数据目录: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn check_target_data_dir(
+    state: State<'_, AppState>,
+    target_dir: String,
+) -> Result<TargetDirCheck, String> {
+    state.db.check_target_data_dir(&PathBuf::from(target_dir))
+}
+
+#[tauri::command]
+pub fn migrate_data_dir(
+    state: State<'_, AppState>,
+    target_dir: String,
+    mode: MigrateMode,
+) -> Result<String, String> {
+    state.tracker.begin_migration_pause();
+    let res = state.db.migrate_data_dir(PathBuf::from(target_dir), mode);
+    state.tracker.end_migration_pause();
+
+    if res.is_ok() {
+        // Reload idle threshold from potentially newly loaded database
+        if let Ok(settings) = state.db.get_settings(autostart::is_autostart_enabled()) {
+            state
+                .tracker
+                .set_idle_threshold_minutes(settings.idle_threshold_minutes);
+        }
+    }
+    res
+}
+
+#[tauri::command]
+pub fn export_sqlite_backup(
+    state: State<'_, AppState>,
+    dest_path: String,
+) -> Result<(), String> {
+    state.tracker.flush_now();
+    state.db.export_sqlite_backup(&PathBuf::from(dest_path))
+}
+
+#[tauri::command]
+pub fn export_csv(
+    state: State<'_, AppState>,
+    dest_path: String,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+) -> Result<usize, String> {
+    state.tracker.flush_now();
+    state
+        .db
+        .export_csv(&PathBuf::from(dest_path), start_ts, end_ts)
+}
+
+#[tauri::command]
+pub fn preview_patina_import(
+    state: State<'_, AppState>,
+    source_path: String,
+    import_categories: bool,
+    skip_overlapping: bool,
+) -> Result<PatinaImportPreview, String> {
+    state.tracker.flush_now();
+    state.db.preview_patina_import(
+        &PathBuf::from(source_path),
+        import_categories,
+        skip_overlapping,
+    )
+}
+
+#[tauri::command]
+pub fn execute_patina_import(
+    state: State<'_, AppState>,
+    source_path: String,
+    import_categories: bool,
+    skip_overlapping: bool,
+) -> Result<PatinaImportResult, String> {
+    state.tracker.flush_now();
+    state.db.execute_patina_import(
+        &PathBuf::from(source_path),
+        import_categories,
+        skip_overlapping,
+    )
+}
+
+// ==================== App Lifecycle ====================
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
+    state.allow_exit.store(true, Ordering::SeqCst);
+    state.tracker.shutdown();
+    app.exit(0);
+}
