@@ -118,6 +118,13 @@ pub struct DeleteRangePreview {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReassignResult {
+    pub affected_segments: i64,
+    pub total_reassigned_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TargetDirCheck {
     pub target_dir: String,
     pub is_same_as_current: bool,

@@ -216,3 +216,66 @@ fn test_patina_import_real_export_if_present() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_reassign_segment_and_range() {
+    let dir = temp_db_dir("reassign");
+    let db = Database::open(dir.clone()).unwrap();
+
+    let (obs_id, _) = db
+        .upsert_app("obsidian.exe", "Obsidian.exe", "Obsidian", None, None, 100)
+        .unwrap();
+    let (re4_id, _) = db
+        .upsert_app("re4.exe", "re4.exe", "Resident Evil 4", None, None, 100)
+        .unwrap();
+    let (vivaldi_id, _) = db
+        .upsert_app("vivaldi.exe", "vivaldi.exe", "Vivaldi", None, None, 100)
+        .unwrap();
+
+    // Insert 4 segments:
+    // seg1: [1000, 2000) obsidian
+    // seg2: [2500, 6500) obsidian (will be straddled by [3000, 5000))
+    // seg3: [7000, 8000) vivaldi  (right-overlap with [7500, 9000))
+    // seg4: [8200, 9500) vivaldi  (left-overlap with [7500, 9000))
+    let seg1_id = db.insert_segment(obs_id, 1000, 2000).unwrap();
+    let _seg2_id = db.insert_segment(obs_id, 2500, 6500).unwrap();
+    let _seg3_id = db.insert_segment(vivaldi_id, 7000, 8000).unwrap();
+    let _seg4_id = db.insert_segment(vivaldi_id, 8200, 9500).unwrap();
+
+    // 1. Single segment reassign
+    let same = db.reassign_segment(seg1_id, obs_id).unwrap();
+    assert_eq!(same.affected_segments, 0);
+    assert_eq!(same.total_reassigned_seconds, 0);
+
+    let single = db.reassign_segment(seg1_id, re4_id).unwrap();
+    assert_eq!(single.affected_segments, 1);
+    assert_eq!(single.total_reassigned_seconds, 1000);
+
+    // 2. Range reassign splitting straddled seg2: [3000, 5000) -> re4
+    let r1 = db.reassign_range(3000, 5000, re4_id, None).unwrap();
+    assert_eq!(r1.affected_segments, 1);
+    assert_eq!(r1.total_reassigned_seconds, 2000);
+
+    // 3. Range reassign overlapping seg3 (right) and seg4 (left): [7500, 9000) -> re4
+    let r2 = db.reassign_range(7500, 9000, re4_id, None).unwrap();
+    assert_eq!(r2.affected_segments, 2);
+    assert_eq!(r2.total_reassigned_seconds, 500 + 800);
+
+    let segs = db.get_timeline_segments(0, 10000).unwrap();
+    assert_eq!(segs.len(), 8);
+    assert_eq!((segs[0].app_id, segs[0].start_ts, segs[0].end_ts), (re4_id, 1000, 2000));
+    assert_eq!((segs[1].app_id, segs[1].start_ts, segs[1].end_ts), (obs_id, 2500, 3000));
+    assert_eq!((segs[2].app_id, segs[2].start_ts, segs[2].end_ts), (re4_id, 3000, 5000));
+    assert_eq!((segs[3].app_id, segs[3].start_ts, segs[3].end_ts), (obs_id, 5000, 6500));
+    assert_eq!((segs[4].app_id, segs[4].start_ts, segs[4].end_ts), (vivaldi_id, 7000, 7500));
+    assert_eq!((segs[5].app_id, segs[5].start_ts, segs[5].end_ts), (re4_id, 7500, 8000));
+    assert_eq!((segs[6].app_id, segs[6].start_ts, segs[6].end_ts), (re4_id, 8200, 9000));
+    assert_eq!((segs[7].app_id, segs[7].start_ts, segs[7].end_ts), (vivaldi_id, 9000, 9500));
+
+    let stats = db.get_home_stats(0, 10000).unwrap();
+    assert_eq!(stats.total_seconds, 1000 + 4000 + 1000 + 1300);
+    let re4_stat = stats.by_app.iter().find(|a| a.app_id == re4_id).unwrap();
+    assert_eq!(re4_stat.duration_seconds, 1000 + 2000 + 500 + 800);
+
+    let _ = fs::remove_dir_all(&dir);
+}

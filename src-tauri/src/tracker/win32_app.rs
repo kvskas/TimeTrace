@@ -11,11 +11,12 @@ use std::sync::OnceLock;
 #[cfg(windows)]
 use windows::core::{PCWSTR, PWSTR};
 #[cfg(windows)]
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetMonitorInfoW, GetObjectW,
+    MonitorFromWindow, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{
@@ -31,8 +32,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumChildWindows, GetClassNameW, GetForegroundWindow, GetIconInfo,
-    GetWindowThreadProcessId, HICON, ICONINFO,
+    DestroyIcon, EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetIconInfo,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, GWL_EXSTYLE, HICON, ICONINFO,
+    IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 
 /// Default system shell executables that should never be tracked.
@@ -71,6 +73,7 @@ pub struct ForegroundAppInfo {
     pub display_name: String,
     pub exe_path: Option<String>,
     pub icon_base64: Option<String>,
+    pub is_monitor_filling: bool,
 }
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
@@ -88,78 +91,228 @@ fn name_cache() -> &'static Mutex<HashMap<String, String>> {
 pub fn get_foreground_app() -> Option<ForegroundAppInfo> {
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return None;
-        }
+        resolve_window_app_info(hwnd, false).map(|(info, _)| info)
+    }
+}
 
-        // Filter out pure desktop / taskbar shell windows
-        let class_name = get_window_class_name(hwnd);
-        if DESKTOP_WINDOW_CLASSES.iter().any(|c| *c == class_name) {
-            return None;
-        }
+/// Inspect a specific top-level window handle and resolve its normalized app identity.
+/// Returns `(info, is_primary_monitor_when_filling)`.
+#[cfg(windows)]
+unsafe fn resolve_window_app_info(
+    hwnd: HWND,
+    exclude_explorer: bool,
+) -> Option<(ForegroundAppInfo, bool)> {
+    if hwnd.0.is_null() {
+        return None;
+    }
 
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
+    // Filter out pure desktop / taskbar shell windows
+    let class_name = get_window_class_name(hwnd);
+    if DESKTOP_WINDOW_CLASSES.iter().any(|c| *c == class_name) {
+        return None;
+    }
 
-        let mut exe_path = get_process_exe_path(pid)?;
-        let mut exe_name = Path::new(&exe_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let mut exe_lower = exe_name.to_lowercase();
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return None;
+    }
 
-        // Penetrate ApplicationFrameHost.exe to find the real UWP / Store app child process
-        let mut resolved_pid = pid;
-        if exe_lower == "applicationframehost.exe" {
-            if let Some(child_pid) = find_uwp_child_pid(hwnd, pid) {
-                resolved_pid = child_pid;
-                if let Some(child_path) = get_process_exe_path(child_pid) {
-                    exe_path = child_path;
-                    exe_name = Path::new(&exe_path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    exe_lower = exe_name.to_lowercase();
-                }
-            } else {
-                // Unresolved empty frame host
-                return None;
+    let mut exe_path = get_process_exe_path(pid)?;
+    let mut exe_name = Path::new(&exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let mut exe_lower = exe_name.to_lowercase();
+
+    // Penetrate ApplicationFrameHost.exe to find the real UWP / Store app child process
+    let mut resolved_pid = pid;
+    if exe_lower == "applicationframehost.exe" {
+        if let Some(child_pid) = find_uwp_child_pid(hwnd, pid) {
+            resolved_pid = child_pid;
+            if let Some(child_path) = get_process_exe_path(child_pid) {
+                exe_path = child_path;
+                exe_name = Path::new(&exe_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                exe_lower = exe_name.to_lowercase();
             }
-        }
-
-        if exe_lower.is_empty() || SYSTEM_SHELL_EXES.contains(&exe_lower.as_str()) {
+        } else {
+            // Unresolved empty frame host
             return None;
         }
+    }
 
-        // Check for UWP PackageFamilyName for stable cross-version key
-        let uwp_family = get_uwp_package_family_name(resolved_pid);
-        let app_key = if let Some(ref family) = uwp_family {
-            format!("uwp:{}", family.to_lowercase())
-        } else {
-            exe_lower.clone()
-        };
+    if exe_lower.is_empty()
+        || SYSTEM_SHELL_EXES.contains(&exe_lower.as_str())
+        || (exclude_explorer && exe_lower == "explorer.exe")
+    {
+        return None;
+    }
 
-        let display_name = get_cached_display_name(&app_key, &exe_path, &exe_name);
-        let icon_base64 = get_cached_icon_base64(&app_key, &exe_path);
+    // Check for UWP PackageFamilyName for stable cross-version key
+    let uwp_family = get_uwp_package_family_name(resolved_pid);
+    let app_key = if let Some(ref family) = uwp_family {
+        format!("uwp:{}", family.to_lowercase())
+    } else {
+        exe_lower.clone()
+    };
 
-        Some(ForegroundAppInfo {
+    let display_name = get_cached_display_name(&app_key, &exe_path, &exe_name);
+    let icon_base64 = get_cached_icon_base64(&app_key, &exe_path);
+    let monitor_filling = is_window_monitor_filling(hwnd);
+
+    Some((
+        ForegroundAppInfo {
             pid: resolved_pid,
             app_key,
             exe_name,
             display_name,
             exe_path: Some(exe_path),
             icon_base64,
-        })
+            is_monitor_filling: monitor_filling.is_some(),
+        },
+        monitor_filling.unwrap_or(false),
+    ))
+}
+
+/// Check whether `hwnd` is a visible, non-minimized, non-tool window that fills its monitor.
+/// Returns `Some(is_primary_monitor)` if it fills the monitor, `None` otherwise.
+#[cfg(windows)]
+unsafe fn is_window_monitor_filling(hwnd: HWND) -> Option<bool> {
+    if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return None;
+    }
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return None;
+    }
+
+    let mut win_rect = RECT::default();
+    if GetWindowRect(hwnd, &mut win_rect).is_err() {
+        return None;
+    }
+
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if hmon.0.is_null() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        return None;
+    }
+
+    let mon = mi.rcMonitor;
+    if mon.right <= mon.left || mon.bottom <= mon.top {
+        return None;
+    }
+
+    const TOLERANCE: i32 = 4;
+    if win_rect.left <= mon.left + TOLERANCE
+        && win_rect.top <= mon.top + TOLERANCE
+        && win_rect.right >= mon.right - TOLERANCE
+        && win_rect.bottom >= mon.bottom - TOLERANCE
+    {
+        const MONITORINFOF_PRIMARY: u32 = 1;
+        Some((mi.dwFlags & MONITORINFOF_PRIMARY) != 0)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+struct GamepadOverrideSearchCtx<'a> {
+    fg_pid: Option<u32>,
+    prev_override_pid: Option<u32>,
+    allow_silent_prev_override: bool,
+    audio_snap: &'a mut crate::tracker::audio::ActiveAudioSnapshot,
+    audio_match: Option<(ForegroundAppInfo, bool)>,
+    silent_prev_match: Option<ForegroundAppInfo>,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_gamepad_override_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut GamepadOverrideSearchCtx<'_>);
+    let Some(is_primary) = is_window_monitor_filling(hwnd) else {
+        return BOOL(1);
+    };
+    let Some((info, _)) = resolve_window_app_info(hwnd, true) else {
+        return BOOL(1);
+    };
+    if ctx.fg_pid == Some(info.pid) {
+        return BOOL(1);
+    }
+
+    if ctx
+        .audio_snap
+        .matches_process(info.pid, info.exe_path.as_deref())
+    {
+        let replace = match &ctx.audio_match {
+            None => true,
+            Some((_, existing_primary)) => !*existing_primary && is_primary,
+        };
+        if replace {
+            ctx.audio_match = Some((info, is_primary));
+            if is_primary {
+                return BOOL(0); // Primary monitor + active audio is best match
+            }
+        }
+    } else if ctx.allow_silent_prev_override
+        && ctx.prev_override_pid == Some(info.pid)
+        && ctx.silent_prev_match.is_none()
+    {
+        ctx.silent_prev_match = Some(info);
+    }
+
+    BOOL(1)
+}
+
+/// Find a visible fullscreen/borderless game running on any monitor when the gamepad is active
+/// in the background while Windows foreground focus remains on another window (e.g. secondary display).
+#[cfg(windows)]
+pub fn find_gamepad_override_app(
+    fg_pid: Option<u32>,
+    prev_override_pid: Option<u32>,
+    allow_silent_prev_override: bool,
+    audio_snap: &mut crate::tracker::audio::ActiveAudioSnapshot,
+) -> Option<ForegroundAppInfo> {
+    unsafe {
+        let mut ctx = GamepadOverrideSearchCtx {
+            fg_pid,
+            prev_override_pid,
+            allow_silent_prev_override,
+            audio_snap,
+            audio_match: None,
+            silent_prev_match: None,
+        };
+        let _ = EnumWindows(
+            Some(enum_gamepad_override_proc),
+            LPARAM(&mut ctx as *mut GamepadOverrideSearchCtx<'_> as isize),
+        );
+        ctx.audio_match
+            .map(|(info, _)| info)
+            .or(ctx.silent_prev_match)
     }
 }
 
 #[cfg(not(windows))]
 pub fn get_foreground_app() -> Option<ForegroundAppInfo> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn find_gamepad_override_app(
+    _fg_pid: Option<u32>,
+    _prev_override_pid: Option<u32>,
+    _allow_silent_prev_override: bool,
+    _audio_snap: &mut crate::tracker::audio::ActiveAudioSnapshot,
+) -> Option<ForegroundAppInfo> {
     None
 }
 

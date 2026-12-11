@@ -7,8 +7,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINF
 #[cfg(windows)]
 use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
 
+#[derive(Debug, Clone, Copy)]
+pub struct InputActivity {
+    pub kb_mouse_idle_secs: u64,
+    pub gamepad_idle_secs: Option<u64>,
+}
+
+impl InputActivity {
+    pub fn effective_idle_secs(self) -> u64 {
+        match self.gamepad_idle_secs {
+            Some(gp) => self.kb_mouse_idle_secs.min(gp),
+            None => self.kb_mouse_idle_secs,
+        }
+    }
+
+    pub fn is_gamepad_only_active(self) -> bool {
+        matches!(self.gamepad_idle_secs, Some(gp) if gp <= 15) && self.kb_mouse_idle_secs >= 3
+    }
+}
+
 pub struct InputMonitor {
     last_gamepad_packets: [u32; 4],
+    gamepad_seen: [bool; 4],
     last_gamepad_activity: Option<Instant>,
 }
 
@@ -16,18 +36,25 @@ impl InputMonitor {
     pub fn new() -> Self {
         Self {
             last_gamepad_packets: [0; 4],
+            gamepad_seen: [false; 4],
             last_gamepad_activity: None,
         }
     }
 
-    /// Returns seconds elapsed since the most recent keyboard, mouse, or XInput gamepad activity.
-    pub fn idle_seconds(&mut self) -> u64 {
-        let kb_mouse_secs = get_kb_mouse_idle_seconds();
-        let gamepad_secs = self.poll_gamepad_idle_seconds();
-        match gamepad_secs {
-            Some(gp) => kb_mouse_secs.min(gp),
-            None => kb_mouse_secs,
+    /// Returns separated keyboard/mouse and XInput gamepad idle durations.
+    pub fn activity(&mut self) -> InputActivity {
+        let kb_mouse_idle_secs = get_kb_mouse_idle_seconds();
+        let gamepad_idle_secs = self.poll_gamepad_idle_seconds();
+        InputActivity {
+            kb_mouse_idle_secs,
+            gamepad_idle_secs,
         }
+    }
+
+    /// Returns seconds elapsed since the most recent keyboard, mouse, or XInput gamepad activity.
+    #[allow(dead_code)]
+    pub fn idle_seconds(&mut self) -> u64 {
+        self.activity().effective_idle_secs()
     }
 
     #[cfg(windows)]
@@ -36,15 +63,17 @@ impl InputMonitor {
         for idx in 0..4u32 {
             let mut state = XINPUT_STATE::default();
             let res = unsafe { XInputGetState(idx, &mut state) };
+            let i = idx as usize;
             if res == 0 {
                 // ERROR_SUCCESS
-                let prev = self.last_gamepad_packets[idx as usize];
-                if prev != 0 && state.dwPacketNumber != prev {
+                if self.gamepad_seen[i] && state.dwPacketNumber != self.last_gamepad_packets[i] {
                     any_changed = true;
                 }
-                self.last_gamepad_packets[idx as usize] = state.dwPacketNumber;
+                self.last_gamepad_packets[i] = state.dwPacketNumber;
+                self.gamepad_seen[i] = true;
             } else {
-                self.last_gamepad_packets[idx as usize] = 0;
+                self.last_gamepad_packets[i] = 0;
+                self.gamepad_seen[i] = false;
             }
         }
         if any_changed {

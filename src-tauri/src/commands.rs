@@ -2,7 +2,8 @@ use crate::autostart;
 use crate::db::Database;
 use crate::models::{
     AppInfo, AppSettings, Category, DeleteRangePreview, HomeStats, MigrateMode,
-    PatinaImportPreview, PatinaImportResult, TargetDirCheck, TimelineSegment, TrackingStatus,
+    PatinaImportPreview, PatinaImportResult, ReassignResult, TargetDirCheck, TimelineSegment,
+    TrackingStatus,
 };
 use crate::tracker::TrackerController;
 use parking_lot::Mutex;
@@ -234,6 +235,39 @@ pub fn execute_delete_range(
     let res = state
         .db
         .execute_delete_range(start_ts, end_ts, app_ids.as_deref())?;
+    let _ = state.db.checkpoint();
+    Ok(res)
+}
+
+// ==================== Reassign Segments ====================
+
+#[tauri::command]
+pub fn reassign_segment(
+    state: State<'_, AppState>,
+    segment_id: i64,
+    target_app_id: i64,
+) -> Result<ReassignResult, String> {
+    state.tracker.flush_now();
+    let res = state.db.reassign_segment(segment_id, target_app_id)?;
+    let _ = state.db.checkpoint();
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn reassign_range(
+    state: State<'_, AppState>,
+    start_ts: i64,
+    end_ts: i64,
+    target_app_id: i64,
+    source_app_ids: Option<Vec<i64>>,
+) -> Result<ReassignResult, String> {
+    state.tracker.flush_now();
+    let res = state.db.reassign_range(
+        start_ts,
+        end_ts,
+        target_app_id,
+        source_app_ids.as_deref(),
+    )?;
     let _ = state.db.checkpoint();
     Ok(res)
 }

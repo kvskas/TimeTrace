@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeftRight,
+  Check,
   ChevronLeft,
   ChevronRight,
   RefreshCw,
+  Search,
   Trash2,
   X,
   ZoomIn,
@@ -10,7 +13,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { AppIcon } from "../components/AppIcon";
-import type { DeleteRangePreset, TimelineSegment } from "../types";
+import type { AppInfo, DeleteRangePreset, TimelineSegment } from "../types";
 import {
   formatClock,
   formatDuration,
@@ -49,6 +52,18 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
     y: number;
   } | null>(null);
 
+  // Reassign modal state (single segment or brushed time range)
+  const [reassignTarget, setReassignTarget] = useState<
+    | { mode: "segment"; seg: TimelineSegment }
+    | { mode: "range"; startTs: number; endTs: number }
+    | null
+  >(null);
+  const [availableApps, setAvailableApps] = useState<AppInfo[]>([]);
+  const [appsLoading, setAppsLoading] = useState(false);
+  const [appSearch, setAppSearch] = useState("");
+  const [selectedAppId, setSelectedAppId] = useState<number | null>(null);
+  const [reassigning, setReassigning] = useState(false);
+
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
@@ -71,6 +86,77 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
     setBrushStart(null);
     setBrushEnd(null);
   }, [loadSegments]);
+
+  const openReassignModal = useCallback(
+    async (
+      target:
+        | { mode: "segment"; seg: TimelineSegment }
+        | { mode: "range"; startTs: number; endTs: number },
+    ) => {
+      setReassignTarget(target);
+      setAppSearch("");
+      setSelectedAppId(null);
+      setAppsLoading(true);
+      try {
+        const apps = await api.listApps(false);
+        setAvailableApps(apps);
+      } catch (err) {
+        onNotify(`加载应用列表失败：${String(err)}`, "error");
+        setReassignTarget(null);
+      } finally {
+        setAppsLoading(false);
+      }
+    },
+    [onNotify],
+  );
+
+  const filteredModalApps = useMemo(() => {
+    const q = appSearch.trim().toLowerCase();
+    if (!q) return availableApps;
+    return availableApps.filter(
+      (a) =>
+        a.effectiveName.toLowerCase().includes(q) ||
+        a.exeName.toLowerCase().includes(q) ||
+        a.appKey.toLowerCase().includes(q) ||
+        a.categoryName.toLowerCase().includes(q),
+    );
+  }, [availableApps, appSearch]);
+
+  const handleConfirmReassign = async () => {
+    if (!reassignTarget || selectedAppId === null) return;
+    setReassigning(true);
+    try {
+      const targetApp = availableApps.find((a) => a.id === selectedAppId);
+      const targetName = targetApp ? targetApp.effectiveName : "目标应用";
+      if (reassignTarget.mode === "segment") {
+        const res = await api.reassignSegment(reassignTarget.seg.id, selectedAppId);
+        onNotify(
+          res.affectedSegments > 0
+            ? `已将 ${formatDuration(res.totalReassignedSeconds)} 的记录改归属到「${targetName}」`
+            : "所选片段已属于该应用",
+        );
+      } else {
+        const res = await api.reassignRange(
+          reassignTarget.startTs,
+          reassignTarget.endTs,
+          selectedAppId,
+        );
+        onNotify(
+          res.affectedSegments > 0
+            ? `已将区间内 ${res.affectedSegments} 条片段（共 ${formatDuration(res.totalReassignedSeconds)}）改归属到「${targetName}」`
+            : "该时间区间内没有需要改归属的记录",
+        );
+        setBrushStart(null);
+        setBrushEnd(null);
+      }
+      setReassignTarget(null);
+      await loadSegments();
+    } catch (err) {
+      onNotify(`修改归属失败：${String(err)}`, "error");
+    } finally {
+      setReassigning(false);
+    }
+  };
 
   const segments = useMemo(() => {
     if (!foldShort) return rawSegments;
@@ -187,7 +273,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
         <div>
           <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">24 小时时间轴</h2>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            当日累计 {formatDuration(totalDaySeconds)} · 鼠标左键拖拽时间轴可框选区间并快捷删除
+            当日累计 {formatDuration(totalDaySeconds)} · 鼠标左键拖拽时间轴可框选区间并快捷改归属或删除
           </p>
         </div>
 
@@ -392,6 +478,20 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
               <button
                 type="button"
                 onClick={() =>
+                  openReassignModal({
+                    mode: "range",
+                    startTs: selectionRange.startTs,
+                    endTs: selectionRange.endTs,
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700"
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+                改归属应用
+              </button>
+              <button
+                type="button"
+                onClick={() =>
                   onJumpToDelete({
                     startTs: selectionRange.startTs,
                     endTs: selectionRange.endTs,
@@ -486,7 +586,8 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                   <th className="rounded-l-md px-3 py-2 font-medium">应用</th>
                   <th className="px-3 py-2 font-medium">分类</th>
                   <th className="px-3 py-2 font-medium">起止时间</th>
-                  <th className="rounded-r-md px-3 py-2 text-right font-medium">持续时长</th>
+                  <th className="px-3 py-2 text-right font-medium">持续时长</th>
+                  <th className="rounded-r-md px-3 py-2 text-right font-medium">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -529,6 +630,16 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                     <td className="px-3 py-2 text-right font-medium text-slate-800 dark:text-slate-100">
                       {formatDurationCompact(seg.durationSeconds)}
                     </td>
+                    <td className="px-3 py-2 text-right">
+                      <button
+                        type="button"
+                        onClick={() => openReassignModal({ mode: "segment", seg })}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-indigo-500/40 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300"
+                      >
+                        <ArrowLeftRight className="h-3 w-3" />
+                        改归属
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -536,6 +647,134 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
           </div>
         )}
       </div>
+
+      {/* Reassign App Modal */}
+      {reassignTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
+          <div className="flex w-full max-w-lg flex-col rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {reassignTarget.mode === "segment" ? "修改片段归属应用" : "修改区间归属应用"}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {reassignTarget.mode === "segment"
+                    ? `原记录：${reassignTarget.seg.appName}（${formatClock(reassignTarget.seg.startTs)} – ${formatClock(reassignTarget.seg.endTs)}，${formatDuration(reassignTarget.seg.durationSeconds)}）`
+                    : `框选区间：${formatClock(reassignTarget.startTs)} – ${formatClock(reassignTarget.endTs)}（${formatDuration(reassignTarget.endTs - reassignTarget.startTs)}）`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !reassigning && setReassignTarget(null)}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5">
+              <div className="relative mb-3">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="搜索目标应用名称、进程名或分类..."
+                  value={appSearch}
+                  onChange={(e) => setAppSearch(e.target.value)}
+                  className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pr-3 pl-8 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:bg-slate-900"
+                />
+              </div>
+
+              <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100 dark:border-slate-800 dark:divide-slate-800">
+                {appsLoading ? (
+                  <div className="py-10 text-center text-xs text-slate-400">
+                    正在加载已记录应用列表...
+                  </div>
+                ) : filteredModalApps.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-400">
+                    未找到匹配的应用
+                  </div>
+                ) : (
+                  filteredModalApps.map((app) => {
+                    const isCurrent =
+                      reassignTarget.mode === "segment" && reassignTarget.seg.appId === app.id;
+                    const isSelected = selectedAppId === app.id;
+                    return (
+                      <button
+                        key={app.id}
+                        type="button"
+                        disabled={isCurrent || reassigning}
+                        onClick={() => setSelectedAppId(app.id)}
+                        className={`flex w-full items-center justify-between px-3 py-2 text-left text-xs transition-colors ${
+                          isCurrent
+                            ? "cursor-not-allowed bg-slate-50/70 opacity-55 dark:bg-slate-800/30"
+                            : isSelected
+                              ? "bg-indigo-50 dark:bg-indigo-500/20"
+                              : "hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <AppIcon
+                            iconBase64={app.iconBase64}
+                            name={app.effectiveName}
+                            color={app.categoryColor}
+                            size={22}
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate font-medium text-slate-800 dark:text-slate-100">
+                              {app.effectiveName}
+                            </div>
+                            <div className="truncate font-mono text-[11px] text-slate-400">
+                              {app.exeName}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span
+                            className="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                            style={{
+                              backgroundColor: `${app.categoryColor}20`,
+                              color: app.categoryColor,
+                            }}
+                          >
+                            {app.categoryName}
+                          </span>
+                          {isCurrent ? (
+                            <span className="text-[11px] text-slate-400">当前归属</span>
+                          ) : isSelected ? (
+                            <Check className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                          ) : null}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-slate-100 px-5 py-3 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={reassigning}
+                onClick={() => setReassignTarget(null)}
+                className="h-8 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={selectedAppId === null || reassigning}
+                onClick={handleConfirmReassign}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <ArrowLeftRight className="h-3.5 w-3.5" />
+                {reassigning ? "保存中..." : "确认改归属"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

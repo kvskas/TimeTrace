@@ -45,6 +45,7 @@ struct ActiveSegment {
     app_name: String,
     pid: u32,
     exe_path: Option<String>,
+    is_gamepad_override: bool,
     start_ts: i64,
     last_db_write_ts: i64,
     last_checkpoint_ts: i64,
@@ -269,13 +270,17 @@ fn tick_once(
         }
 
         // Compute idle duration from keyboard, mouse, and XInput gamepad
-        let raw_idle_secs = input_monitor.idle_seconds();
+        let activity = input_monitor.activity();
+        let raw_idle_secs = activity.effective_idle_secs();
         let threshold_secs = (shared.idle_threshold_minutes.load(Ordering::Relaxed) as u64) * 60;
+        let mut audio_snap: Option<audio::ActiveAudioSnapshot> = None;
 
         // Check foreground-only audio keepalive when idle is growing
         let fg_playing_audio = if raw_idle_secs >= 2 {
             if let Some(ref seg) = st.active {
-                audio::is_foreground_app_playing_audio(seg.pid, seg.exe_path.as_deref())
+                audio_snap
+                    .get_or_insert_with(audio::snapshot_active_audio)
+                    .matches_process(seg.pid, seg.exe_path.as_deref())
             } else {
                 false
             }
@@ -299,9 +304,40 @@ fn tick_once(
             st.is_idle = false;
         }
 
-        // Inspect current foreground app
+        // Inspect current foreground app and apply gamepad background fullscreen override if needed
         let fg = win32_app::get_foreground_app();
-        match fg {
+        let prev_override_pid = st
+            .active
+            .as_ref()
+            .filter(|a| a.is_gamepad_override)
+            .map(|a| a.pid);
+        let gamepad_driving = activity.is_gamepad_only_active()
+            || (prev_override_pid.is_some() && activity.kb_mouse_idle_secs >= 3);
+
+        let (effective_app, used_override) = if gamepad_driving {
+            let snap = audio_snap.get_or_insert_with(audio::snapshot_active_audio);
+            let fg_is_active_fullscreen = fg
+                .as_ref()
+                .map(|a| a.is_monitor_filling && snap.matches_process(a.pid, a.exe_path.as_deref()))
+                .unwrap_or(false);
+            if !fg_is_active_fullscreen {
+                match win32_app::find_gamepad_override_app(
+                    fg.as_ref().map(|a| a.pid),
+                    prev_override_pid,
+                    activity.is_gamepad_only_active(),
+                    snap,
+                ) {
+                    Some(overridden) => (Some(overridden), true),
+                    None => (fg, false),
+                }
+            } else {
+                (fg, false)
+            }
+        } else {
+            (fg, false)
+        };
+
+        match effective_app {
             None => {
                 // Desktop or filtered system shell
                 finalize_active_segment(&shared.db, &mut st.active, now, false);
@@ -317,6 +353,7 @@ fn tick_once(
                     if let Some(ref mut seg) = st.active {
                         // Refresh pid/path in case user switched to another window of the same app
                         seg.pid = app.pid;
+                        seg.is_gamepad_override = used_override;
                         if app.exe_path.is_some() {
                             seg.exe_path = app.exe_path.clone();
                         }
@@ -362,6 +399,7 @@ fn tick_once(
                                 app_name: app.display_name,
                                 pid: app.pid,
                                 exe_path: app.exe_path,
+                                is_gamepad_override: used_override,
                                 start_ts: now,
                                 last_db_write_ts: now,
                                 last_checkpoint_ts: now,

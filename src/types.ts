@@ -92,6 +92,11 @@ export interface DeleteRangePreview {
   totalRemovedSeconds: number;
 }
 
+export interface ReassignResult {
+  affectedSegments: number;
+  totalReassignedSeconds: number;
+}
+
 export interface TargetDirCheck {
   targetDir: string;
   isSameAsCurrent: boolean;

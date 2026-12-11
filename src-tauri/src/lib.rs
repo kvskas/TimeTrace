@@ -166,6 +166,8 @@ pub fn run() {
             commands::set_autostart,
             commands::preview_delete_range,
             commands::execute_delete_range,
+            commands::reassign_segment,
+            commands::reassign_range,
             commands::open_data_dir,
             commands::check_target_data_dir,
             commands::migrate_data_dir,

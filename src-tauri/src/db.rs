@@ -1,7 +1,8 @@
 use crate::bootstrap;
 use crate::models::{
     AppInfo, AppSettings, AppStat, Category, CategoryStat, DeleteRangePreview, HomeStats,
-    MigrateMode, PatinaImportPreview, PatinaImportResult, TargetDirCheck, TimelineSegment,
+    MigrateMode, PatinaImportPreview, PatinaImportResult, ReassignResult, TargetDirCheck,
+    TimelineSegment,
 };
 use crate::patina_import;
 use chrono::{Local, TimeZone, Utc};
@@ -866,6 +867,191 @@ impl Database {
             trimmed_segments,
             split_segments,
             total_removed_seconds,
+        })
+    }
+
+    // ==================== Reassign Segments ====================
+
+    /// Reassign a single usage segment to another application.
+    pub fn reassign_segment(
+        &self,
+        segment_id: i64,
+        target_app_id: i64,
+    ) -> Result<ReassignResult, String> {
+        let mut inner = self.inner.lock();
+        let target_exists: Option<i64> = inner
+            .conn
+            .query_row(
+                "SELECT id FROM apps WHERE id = ?1",
+                params![target_app_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Check target app failed: {}", e))?;
+        if target_exists.is_none() {
+            return Err("目标应用不存在".to_string());
+        }
+
+        let seg: Option<(i64, i64, i64)> = inner
+            .conn
+            .query_row(
+                "SELECT app_id, start_ts, end_ts FROM usage_segments WHERE id = ?1",
+                params![segment_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Query segment failed: {}", e))?;
+        let Some((current_app_id, start_ts, end_ts)) = seg else {
+            return Err("记录片段不存在".to_string());
+        };
+
+        if current_app_id == target_app_id {
+            return Ok(ReassignResult {
+                affected_segments: 0,
+                total_reassigned_seconds: 0,
+            });
+        }
+
+        let tx = inner
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin reassign tx failed: {}", e))?;
+        tx.execute(
+            "UPDATE usage_segments SET app_id = ?1 WHERE id = ?2",
+            params![target_app_id, segment_id],
+        )
+        .map_err(|e| format!("Reassign segment failed: {}", e))?;
+        tx.execute(
+            "UPDATE apps SET last_seen_at = MAX(last_seen_at, ?1) WHERE id = ?2",
+            params![end_ts, target_app_id],
+        )
+        .map_err(|e| format!("Update target app last_seen_at failed: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("Commit reassign tx failed: {}", e))?;
+        let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+
+        Ok(ReassignResult {
+            affected_segments: 1,
+            total_reassigned_seconds: (end_ts - start_ts).max(0),
+        })
+    }
+
+    /// Reassign all segments (or overlapping portions) within [range_start, range_end) to another application.
+    pub fn reassign_range(
+        &self,
+        range_start: i64,
+        range_end: i64,
+        target_app_id: i64,
+        source_app_ids: Option<&[i64]>,
+    ) -> Result<ReassignResult, String> {
+        if range_end <= range_start {
+            return Err("结束时间必须晚于开始时间".to_string());
+        }
+        let mut inner = self.inner.lock();
+        let target_exists: Option<i64> = inner
+            .conn
+            .query_row(
+                "SELECT id FROM apps WHERE id = ?1",
+                params![target_app_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Check target app failed: {}", e))?;
+        if target_exists.is_none() {
+            return Err("目标应用不存在".to_string());
+        }
+
+        let rows = fetch_overlapping_segments(&inner.conn, range_start, range_end, source_app_ids)?;
+        let mut affected_segments = 0i64;
+        let mut total_reassigned_seconds = 0i64;
+        let mut max_end_ts = 0i64;
+
+        let tx = inner
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin reassign range tx failed: {}", e))?;
+
+        for (id, app_id, s, e) in &rows {
+            if *app_id == target_app_id {
+                continue;
+            }
+            if *s >= range_start && *e <= range_end {
+                tx.execute(
+                    "UPDATE usage_segments SET app_id = ?1 WHERE id = ?2",
+                    params![target_app_id, id],
+                )
+                .map_err(|err| format!("Reassign full segment failed: {}", err))?;
+                affected_segments += 1;
+                total_reassigned_seconds += e - s;
+                max_end_ts = max_end_ts.max(*e);
+            } else if *s < range_start && *e > range_end {
+                // Split [s, e] into [s, range_start] (old), [range_start, range_end] (target), [range_end, e] (old)
+                tx.execute(
+                    "UPDATE usage_segments SET end_ts = ?1 WHERE id = ?2",
+                    params![range_start, id],
+                )
+                .map_err(|err| format!("Split-left update failed: {}", err))?;
+                tx.execute(
+                    "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
+                    params![target_app_id, range_start, range_end],
+                )
+                .map_err(|err| format!("Split-middle insert failed: {}", err))?;
+                tx.execute(
+                    "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
+                    params![app_id, range_end, e],
+                )
+                .map_err(|err| format!("Split-right insert failed: {}", err))?;
+                affected_segments += 1;
+                total_reassigned_seconds += range_end - range_start;
+                max_end_ts = max_end_ts.max(range_end);
+            } else if *s < range_start && *e > range_start && *e <= range_end {
+                // Trim original to [s, range_start], insert [range_start, e] for target
+                tx.execute(
+                    "UPDATE usage_segments SET end_ts = ?1 WHERE id = ?2",
+                    params![range_start, id],
+                )
+                .map_err(|err| format!("Reassign right-overlap trim failed: {}", err))?;
+                tx.execute(
+                    "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
+                    params![target_app_id, range_start, e],
+                )
+                .map_err(|err| format!("Reassign right-overlap insert failed: {}", err))?;
+                affected_segments += 1;
+                total_reassigned_seconds += e - range_start;
+                max_end_ts = max_end_ts.max(*e);
+            } else if *s >= range_start && *s < range_end && *e > range_end {
+                // Trim original to [range_end, e], insert [s, range_end] for target
+                tx.execute(
+                    "UPDATE usage_segments SET start_ts = ?1 WHERE id = ?2",
+                    params![range_end, id],
+                )
+                .map_err(|err| format!("Reassign left-overlap trim failed: {}", err))?;
+                tx.execute(
+                    "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
+                    params![target_app_id, s, range_end],
+                )
+                .map_err(|err| format!("Reassign left-overlap insert failed: {}", err))?;
+                affected_segments += 1;
+                total_reassigned_seconds += range_end - s;
+                max_end_ts = max_end_ts.max(range_end);
+            }
+        }
+
+        if affected_segments > 0 {
+            tx.execute(
+                "UPDATE apps SET last_seen_at = MAX(last_seen_at, ?1) WHERE id = ?2",
+                params![max_end_ts, target_app_id],
+            )
+            .map_err(|e| format!("Update target app last_seen_at failed: {}", e))?;
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Commit reassign range tx failed: {}", e))?;
+        let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+
+        Ok(ReassignResult {
+            affected_segments,
+            total_reassigned_seconds,
         })
     }
 

@@ -10,6 +10,7 @@ import type {
   MigrateMode,
   PatinaImportPreview,
   PatinaImportResult,
+  ReassignResult,
   TargetDirCheck,
   TimelineSegment,
   TrackingStatus,
@@ -90,6 +91,23 @@ export const api = {
       startTs,
       endTs,
       appIds: appIds && appIds.length > 0 ? appIds : null,
+    }),
+
+  // Reassign Segments
+  reassignSegment: (segmentId: number, targetAppId: number) =>
+    invoke<ReassignResult>("reassign_segment", { segmentId, targetAppId }),
+
+  reassignRange: (
+    startTs: number,
+    endTs: number,
+    targetAppId: number,
+    sourceAppIds?: number[] | null
+  ) =>
+    invoke<ReassignResult>("reassign_range", {
+      startTs,
+      endTs,
+      targetAppId,
+      sourceAppIds: sourceAppIds && sourceAppIds.length > 0 ? sourceAppIds : null,
     }),
 
   // Data Dir & Export

@@ -27,14 +27,52 @@ use crate::tracker::win32_app::get_process_exe_path;
 /// Minimum peak level threshold to treat audio as actively playing (excludes muted/silent sessions).
 const PEAK_THRESHOLD: f32 = 0.0005;
 
-/// Check whether the current foreground application itself (same PID, same exe path, or same process tree)
-/// is actively outputting non-silent audio via WASAPI.
-/// Background audio from other applications (e.g., music player while editor is foreground) returns false.
 #[cfg(windows)]
-pub fn is_foreground_app_playing_audio(fg_pid: u32, fg_exe_path: Option<&str>) -> bool {
-    if fg_pid == 0 {
-        return false;
+#[derive(Default)]
+pub struct ActiveAudioSnapshot {
+    pids: Vec<u32>,
+    exe_paths_lower: HashSet<String>,
+    parent_map: Option<HashMap<u32, u32>>,
+}
+
+#[cfg(windows)]
+impl ActiveAudioSnapshot {
+    /// Returns true if the given process (same PID, same exe path, or same process tree)
+    /// is actively outputting non-silent audio in this snapshot.
+    pub fn matches_process(&mut self, fg_pid: u32, fg_exe_path: Option<&str>) -> bool {
+        if fg_pid == 0 || self.pids.is_empty() {
+            return false;
+        }
+
+        // 1. Direct PID match
+        if self.pids.contains(&fg_pid) {
+            return true;
+        }
+
+        // 2. Same normalized exe path match (covers multi-process audio subprocesses)
+        if let Some(fg_path) = fg_exe_path {
+            if self.exe_paths_lower.contains(&fg_path.to_lowercase()) {
+                return true;
+            }
+        }
+
+        // 3. Process-tree aggregation fallback (handles child/sibling helper processes)
+        let parent_map = self.parent_map.get_or_insert_with(build_parent_pid_map);
+        let fg_ancestors = collect_ancestors(fg_pid, parent_map);
+        for &apid in &self.pids {
+            if is_related_process(apid, fg_pid, &fg_ancestors, parent_map) {
+                return true;
+            }
+        }
+
+        false
     }
+}
+
+/// Snapshot all processes currently outputting non-silent audio via WASAPI.
+#[cfg(windows)]
+pub fn snapshot_active_audio() -> ActiveAudioSnapshot {
+    let mut snapshot = ActiveAudioSnapshot::default();
 
     unsafe {
         // Ensure COM is initialized on this thread (safe to call repeatedly; RPC_E_CHANGED_MODE is fine)
@@ -43,31 +81,28 @@ pub fn is_foreground_app_playing_audio(fg_pid: u32, fg_exe_path: Option<&str>) -
         let enumerator: IMMDeviceEnumerator =
             match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
                 Ok(e) => e,
-                Err(_) => return false,
+                Err(_) => return snapshot,
             };
 
         let device = match enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
             Ok(d) => d,
-            Err(_) => return false,
+            Err(_) => return snapshot,
         };
 
         let manager: IAudioSessionManager2 = match device.Activate(CLSCTX_ALL, None) {
             Ok(m) => m,
-            Err(_) => return false,
+            Err(_) => return snapshot,
         };
 
         let session_enum = match manager.GetSessionEnumerator() {
             Ok(s) => s,
-            Err(_) => return false,
+            Err(_) => return snapshot,
         };
 
         let count = match session_enum.GetCount() {
             Ok(c) => c,
-            Err(_) => return false,
+            Err(_) => return snapshot,
         };
-
-        let fg_exe_lower = fg_exe_path.map(|s| s.to_lowercase());
-        let mut active_audio_pids: Vec<u32> = Vec::new();
 
         for i in 0..count {
             let Ok(ctrl) = session_enum.GetSession(i) else {
@@ -94,38 +129,28 @@ pub fn is_foreground_app_playing_audio(fg_pid: u32, fg_exe_path: Option<&str>) -
                 continue;
             }
 
-            // 1. Direct PID match
-            if pid == fg_pid {
-                return true;
-            }
-
-            // 2. Same normalized exe path match (covers Chrome/Edge/Electron multi-process audio subprocesses)
-            if let Some(ref fg_path) = fg_exe_lower {
+            if !snapshot.pids.contains(&pid) {
+                snapshot.pids.push(pid);
                 if let Some(audio_path) = get_process_exe_path(pid) {
-                    if audio_path.to_lowercase() == *fg_path {
-                        return true;
-                    }
+                    snapshot.exe_paths_lower.insert(audio_path.to_lowercase());
                 }
             }
-
-            active_audio_pids.push(pid);
         }
-
-        if active_audio_pids.is_empty() {
-            return false;
-        }
-
-        // 3. Process-tree aggregation fallback (handles child/sibling helper processes)
-        let parent_map = build_parent_pid_map();
-        let fg_ancestors = collect_ancestors(fg_pid, &parent_map);
-        for apid in active_audio_pids {
-            if is_related_process(apid, fg_pid, &fg_ancestors, &parent_map) {
-                return true;
-            }
-        }
-
-        false
     }
+
+    snapshot
+}
+
+/// Check whether the current foreground application itself (same PID, same exe path, or same process tree)
+/// is actively outputting non-silent audio via WASAPI.
+/// Background audio from other applications (e.g., music player while editor is foreground) returns false.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn is_foreground_app_playing_audio(fg_pid: u32, fg_exe_path: Option<&str>) -> bool {
+    if fg_pid == 0 {
+        return false;
+    }
+    snapshot_active_audio().matches_process(fg_pid, fg_exe_path)
 }
 
 #[cfg(windows)]
@@ -201,6 +226,23 @@ fn is_related_process(
 }
 
 #[cfg(not(windows))]
+#[derive(Default)]
+pub struct ActiveAudioSnapshot;
+
+#[cfg(not(windows))]
+impl ActiveAudioSnapshot {
+    pub fn matches_process(&mut self, _fg_pid: u32, _fg_exe_path: Option<&str>) -> bool {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub fn snapshot_active_audio() -> ActiveAudioSnapshot {
+    ActiveAudioSnapshot
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn is_foreground_app_playing_audio(_fg_pid: u32, _fg_exe_path: Option<&str>) -> bool {
     false
 }
