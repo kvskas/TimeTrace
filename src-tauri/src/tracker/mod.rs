@@ -152,6 +152,16 @@ impl TrackerController {
         }
     }
 
+    /// Flush and detach the active segment before destructive or overlapping DB edits.
+    pub fn flush_and_detach_active(&self) {
+        if self.inner.migration_paused.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Utc::now().timestamp();
+        let mut st = self.inner.state.lock();
+        finalize_active_segment(&self.inner.db, &mut st.active, now, false);
+    }
+
     /// Pause all DB writes and finalize current segment before data directory migration.
     pub fn begin_migration_pause(&self) {
         self.inner.migration_paused.store(true, Ordering::Release);

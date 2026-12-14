@@ -1,11 +1,11 @@
 use crate::autostart;
 use crate::db::Database;
 use crate::models::{
-    AppInfo, AppSettings, Category, DeleteRangePreview, HomeStats, MigrateMode,
-    PatinaImportPreview, PatinaImportResult, ReassignResult, TargetDirCheck, TimelineSegment,
-    TrackingStatus,
+    AppInfo, AppSettings, Category, ConflictMode, DeleteRangePreview, ExeInspectResult, HomeStats,
+    ManualSegmentPreview, ManualSegmentResult, MigrateMode, PatinaImportPreview, PatinaImportResult,
+    ReassignResult, TargetDirCheck, TimelineSegment, TrackingStatus,
 };
-use crate::tracker::TrackerController;
+use crate::tracker::{win32_app, TrackerController};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::process::Command;
@@ -231,7 +231,7 @@ pub fn execute_delete_range(
     end_ts: i64,
     app_ids: Option<Vec<i64>>,
 ) -> Result<DeleteRangePreview, String> {
-    state.tracker.flush_now();
+    state.tracker.flush_and_detach_active();
     let res = state
         .db
         .execute_delete_range(start_ts, end_ts, app_ids.as_deref())?;
@@ -247,7 +247,7 @@ pub fn reassign_segment(
     segment_id: i64,
     target_app_id: i64,
 ) -> Result<ReassignResult, String> {
-    state.tracker.flush_now();
+    state.tracker.flush_and_detach_active();
     let res = state.db.reassign_segment(segment_id, target_app_id)?;
     let _ = state.db.checkpoint();
     Ok(res)
@@ -261,7 +261,7 @@ pub fn reassign_range(
     target_app_id: i64,
     source_app_ids: Option<Vec<i64>>,
 ) -> Result<ReassignResult, String> {
-    state.tracker.flush_now();
+    state.tracker.flush_and_detach_active();
     let res = state.db.reassign_range(
         start_ts,
         end_ts,
@@ -270,6 +270,109 @@ pub fn reassign_range(
     )?;
     let _ = state.db.checkpoint();
     Ok(res)
+}
+
+// ==================== Manual Segments & Custom Apps ====================
+
+#[tauri::command]
+pub fn inspect_exe_file(
+    state: State<'_, AppState>,
+    exe_path: String,
+) -> Result<ExeInspectResult, String> {
+    let (app_key, exe_name, display_name, icon_base64) = win32_app::inspect_exe_path(&exe_path)?;
+    let existing = state.db.find_app_summary_by_key(&app_key)?;
+    Ok(ExeInspectResult {
+        app_key,
+        exe_name,
+        display_name,
+        exe_path,
+        icon_base64,
+        existing_app_id: existing.as_ref().map(|(id, _, _)| *id),
+        existing_app_name: existing.as_ref().map(|(_, name, _)| name.clone()),
+        existing_category_id: existing.as_ref().map(|(_, _, cat_id)| *cat_id),
+    })
+}
+
+#[tauri::command]
+pub fn create_custom_app(
+    state: State<'_, AppState>,
+    name: String,
+    category_id: i64,
+    exe_path: Option<String>,
+    exe_name: Option<String>,
+    icon_base64: Option<String>,
+) -> Result<AppInfo, String> {
+    state.db.create_custom_app(
+        &name,
+        category_id,
+        exe_path.as_deref(),
+        exe_name.as_deref(),
+        icon_base64.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn preview_manual_segment(
+    state: State<'_, AppState>,
+    start_ts: i64,
+    end_ts: i64,
+    exclude_segment_id: Option<i64>,
+) -> Result<ManualSegmentPreview, String> {
+    state.tracker.flush_now();
+    state
+        .db
+        .preview_manual_segment(start_ts, end_ts, exclude_segment_id)
+}
+
+#[tauri::command]
+pub fn add_manual_segment(
+    state: State<'_, AppState>,
+    app_id: i64,
+    start_ts: i64,
+    end_ts: i64,
+    note: Option<String>,
+    conflict_mode: ConflictMode,
+) -> Result<ManualSegmentResult, String> {
+    state.tracker.flush_and_detach_active();
+    state
+        .db
+        .add_manual_segment(app_id, start_ts, end_ts, note.as_deref(), conflict_mode)
+}
+
+#[tauri::command]
+pub fn update_manual_segment(
+    state: State<'_, AppState>,
+    segment_id: i64,
+    app_id: i64,
+    start_ts: i64,
+    end_ts: i64,
+    note: Option<String>,
+    conflict_mode: ConflictMode,
+) -> Result<ManualSegmentResult, String> {
+    state.tracker.flush_and_detach_active();
+    state.db.update_manual_segment(
+        segment_id,
+        app_id,
+        start_ts,
+        end_ts,
+        note.as_deref(),
+        conflict_mode,
+    )
+}
+
+#[tauri::command]
+pub fn update_segment_note(
+    state: State<'_, AppState>,
+    segment_id: i64,
+    note: Option<String>,
+) -> Result<(), String> {
+    state.db.update_segment_note(segment_id, note.as_deref())
+}
+
+#[tauri::command]
+pub fn delete_single_segment(state: State<'_, AppState>, segment_id: i64) -> Result<i64, String> {
+    state.tracker.flush_and_detach_active();
+    state.db.delete_single_segment(segment_id)
 }
 
 // ==================== Data Dir & Export ====================

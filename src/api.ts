@@ -5,8 +5,12 @@ import type {
   AppInfo,
   AppSettings,
   Category,
+  ConflictMode,
   DeleteRangePreview,
+  ExeInspectResult,
   HomeStats,
+  ManualSegmentPreview,
+  ManualSegmentResult,
   MigrateMode,
   PatinaImportPreview,
   PatinaImportResult,
@@ -109,6 +113,84 @@ export const api = {
       targetAppId,
       sourceAppIds: sourceAppIds && sourceAppIds.length > 0 ? sourceAppIds : null,
     }),
+
+  // Manual Segments & Custom Apps
+  pickExeFile: async (): Promise<string | null> => {
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: "选择本地应用程序 (.exe)",
+      filters: [{ name: "可执行文件", extensions: ["exe"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  inspectExeFile: (exePath: string) =>
+    invoke<ExeInspectResult>("inspect_exe_file", { exePath }),
+
+  createCustomApp: (params: {
+    name: string;
+    categoryId: number;
+    exePath?: string | null;
+    exeName?: string | null;
+    iconBase64?: string | null;
+  }) =>
+    invoke<AppInfo>("create_custom_app", {
+      name: params.name,
+      categoryId: params.categoryId,
+      exePath: params.exePath ?? null,
+      exeName: params.exeName ?? null,
+      iconBase64: params.iconBase64 ?? null,
+    }),
+
+  previewManualSegment: (
+    startTs: number,
+    endTs: number,
+    excludeSegmentId?: number | null
+  ) =>
+    invoke<ManualSegmentPreview>("preview_manual_segment", {
+      startTs,
+      endTs,
+      excludeSegmentId: excludeSegmentId ?? null,
+    }),
+
+  addManualSegment: (params: {
+    appId: number;
+    startTs: number;
+    endTs: number;
+    note?: string | null;
+    conflictMode: ConflictMode;
+  }) =>
+    invoke<ManualSegmentResult>("add_manual_segment", {
+      appId: params.appId,
+      startTs: params.startTs,
+      endTs: params.endTs,
+      note: params.note ?? null,
+      conflictMode: params.conflictMode,
+    }),
+
+  updateManualSegment: (params: {
+    segmentId: number;
+    appId: number;
+    startTs: number;
+    endTs: number;
+    note?: string | null;
+    conflictMode: ConflictMode;
+  }) =>
+    invoke<ManualSegmentResult>("update_manual_segment", {
+      segmentId: params.segmentId,
+      appId: params.appId,
+      startTs: params.startTs,
+      endTs: params.endTs,
+      note: params.note ?? null,
+      conflictMode: params.conflictMode,
+    }),
+
+  updateSegmentNote: (segmentId: number, note: string | null) =>
+    invoke<void>("update_segment_note", { segmentId, note }),
+
+  deleteSingleSegment: (segmentId: number) =>
+    invoke<number>("delete_single_segment", { segmentId }),
 
   // Data Dir & Export
   openDataDir: () => invoke<void>("open_data_dir"),

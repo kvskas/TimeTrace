@@ -1,7 +1,9 @@
+use chrono::Utc;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-use timetrace_lib::db::{Database, UNCATEGORIZED_NAME};
+use timetrace_lib::db::{Database, DB_FILENAME, UNCATEGORIZED_NAME};
+use timetrace_lib::models::ConflictMode;
 
 fn temp_db_dir(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -276,6 +278,264 @@ fn test_reassign_segment_and_range() {
     assert_eq!(stats.total_seconds, 1000 + 4000 + 1000 + 1300);
     let re4_stat = stats.by_app.iter().find(|a| a.app_id == re4_id).unwrap();
     assert_eq!(re4_stat.duration_seconds, 1000 + 2000 + 500 + 800);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_legacy_schema_migration_adds_manual_and_note_columns() {
+    let dir = temp_db_dir("migrate_cols");
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join(DB_FILENAME);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                color TEXT NOT NULL,
+                is_system INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE apps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_key TEXT NOT NULL UNIQUE,
+                exe_name TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                custom_alias TEXT,
+                exe_path TEXT,
+                icon_base64 TEXT,
+                category_id INTEGER NOT NULL REFERENCES categories(id),
+                is_ignored INTEGER NOT NULL DEFAULT 0,
+                first_seen_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL
+            );
+            CREATE TABLE usage_segments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+                start_ts INTEGER NOT NULL,
+                end_ts INTEGER NOT NULL
+            );
+            CREATE TABLE settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            INSERT INTO categories (id, name, color, is_system, sort_order, created_at)
+            VALUES (1, '未分类', '#94A3B8', 1, 999, 100);
+            INSERT INTO apps (id, app_key, exe_name, display_name, category_id, is_ignored, first_seen_at, last_seen_at)
+            VALUES (1, 'code.exe', 'code.exe', 'VS Code', 1, 0, 100, 200);
+            INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (1, 100, 200);",
+        )
+        .unwrap();
+    }
+
+    let db = Database::open(dir.clone()).unwrap();
+    let segs = db.get_timeline_segments(0, 1000).unwrap();
+    assert_eq!(segs.len(), 1);
+    assert!(!segs[0].is_manual);
+    assert_eq!(segs[0].note, None);
+    assert_eq!(segs[0].raw_start_ts, 100);
+    assert_eq!(segs[0].raw_end_ts, 200);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_custom_app_creation_and_reuse() {
+    let dir = temp_db_dir("custom_app");
+    let db = Database::open(dir.clone()).unwrap();
+    let cats = db.list_categories().unwrap();
+    let study_cat = cats.iter().find(|c| c.name == "学习").unwrap();
+    let dev_cat = cats.iter().find(|c| c.name == "工作/开发").unwrap();
+
+    // Pure custom project
+    let book = db
+        .create_custom_app("离线阅读", study_cat.id, None, None, None)
+        .unwrap();
+    assert!(book.app_key.starts_with("manual:"));
+    assert_eq!(book.exe_name, "自定义项目");
+    assert_eq!(book.effective_name, "离线阅读");
+    assert_eq!(book.category_id, study_cat.id);
+
+    // Duplicate custom name rejected (case-insensitive)
+    let dup = db.create_custom_app("离线阅读", study_cat.id, None, None, None);
+    assert!(dup.is_err());
+
+    // Exe-backed custom app
+    let figma = db
+        .create_custom_app(
+            "Figma Desktop",
+            dev_cat.id,
+            Some("C:\\Program Files\\Figma\\Figma.exe"),
+            Some("Figma.exe"),
+            Some("data:image/png;base64,AAA"),
+        )
+        .unwrap();
+    assert_eq!(figma.app_key, "figma.exe");
+    assert_eq!(figma.exe_name, "Figma.exe");
+    assert_eq!(figma.icon_base64.as_deref(), Some("data:image/png;base64,AAA"));
+
+    // Subsequent creation/upsert with same app_key reuses existing app id
+    let (upserted_id, ignored) = db
+        .upsert_app("figma.exe", "Figma.exe", "Figma", None, None, 5000)
+        .unwrap();
+    assert!(!ignored);
+    assert_eq!(upserted_id, figma.id);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_manual_segment_fill_gaps_overwrite_edit_delete_and_csv() {
+    let dir = temp_db_dir("manual_crud");
+    let db = Database::open(dir.clone()).unwrap();
+    let cats = db.list_categories().unwrap();
+    let study_cat = cats.iter().find(|c| c.name == "学习").unwrap();
+
+    let (code_id, _) = db
+        .upsert_app("code.exe", "code.exe", "VS Code", None, None, 1000)
+        .unwrap();
+    let reading = db
+        .create_custom_app("纸质书阅读", study_cat.id, None, None, None)
+        .unwrap();
+
+    // Existing auto segment [2000, 4000) with note
+    let auto_id = db.insert_segment(code_id, 2000, 4000).unwrap();
+    db.update_segment_note(auto_id, Some("写后端代码")).unwrap();
+
+    // Future end timestamp must be rejected
+    let now = Utc::now().timestamp();
+    let future_res = db.add_manual_segment(
+        reading.id,
+        now + 100,
+        now + 500,
+        None,
+        ConflictMode::FillGaps,
+    );
+    assert!(future_res.is_err());
+
+    // Preview [1000, 5000) overlapping [2000, 4000)
+    let preview = db.preview_manual_segment(1000, 5000, None).unwrap();
+    assert_eq!(preview.requested_seconds, 4000);
+    assert_eq!(preview.overlapping_segments, 1);
+    assert_eq!(preview.overlapping_seconds, 2000);
+    assert_eq!(preview.gap_count, 2);
+    assert_eq!(preview.fillable_seconds, 2000);
+    assert_eq!(preview.deleted_segments, 1);
+
+    // FillGaps on [1000, 5000) -> inserts [1000, 2000) and [4000, 5000)
+    let add_fill = db
+        .add_manual_segment(
+            reading.id,
+            1000,
+            5000,
+            Some("早晚阅读"),
+            ConflictMode::FillGaps,
+        )
+        .unwrap();
+    assert_eq!(add_fill.inserted_segments, 2);
+    assert_eq!(add_fill.inserted_seconds, 2000);
+
+    // Completely covered range [2000, 4000) under FillGaps must error
+    let full_err = db.add_manual_segment(
+        reading.id,
+        2000,
+        4000,
+        None,
+        ConflictMode::FillGaps,
+    );
+    assert!(full_err.is_err());
+
+    // Overwrite on [2500, 3500) -> splits auto_id into [2000, 2500) and [3500, 4000) preserving note
+    let add_over = db
+        .add_manual_segment(
+            reading.id,
+            2500,
+            3500,
+            Some("午休看书"),
+            ConflictMode::Overwrite,
+        )
+        .unwrap();
+    assert_eq!(add_over.inserted_segments, 1);
+    assert_eq!(add_over.split_segments, 1);
+
+    let segs = db.get_timeline_segments(0, 10000).unwrap();
+    assert_eq!(segs.len(), 5);
+    assert_eq!((segs[0].start_ts, segs[0].end_ts, segs[0].is_manual), (1000, 2000, true));
+    assert_eq!(
+        (segs[1].start_ts, segs[1].end_ts, segs[1].is_manual, segs[1].note.as_deref()),
+        (2000, 2500, false, Some("写后端代码"))
+    );
+    assert_eq!(
+        (segs[2].start_ts, segs[2].end_ts, segs[2].is_manual, segs[2].note.as_deref()),
+        (2500, 3500, true, Some("午休看书"))
+    );
+    assert_eq!(
+        (segs[3].start_ts, segs[3].end_ts, segs[3].is_manual, segs[3].note.as_deref()),
+        (3500, 4000, false, Some("写后端代码"))
+    );
+    assert_eq!((segs[4].start_ts, segs[4].end_ts, segs[4].is_manual), (4000, 5000, true));
+
+    // Cannot edit auto segment via update_manual_segment
+    assert!(db
+        .update_manual_segment(segs[1].id, reading.id, 2000, 2400, None, ConflictMode::FillGaps)
+        .is_err());
+
+    // Edit manual segment segs[2] to [2400, 3600) with FillGaps (self excluded, trims against [2000, 2500) & [3500, 4000) -> gap is [2500, 3500))
+    let edit_fill = db
+        .update_manual_segment(
+            segs[2].id,
+            reading.id,
+            2400,
+            3600,
+            Some("改备注"),
+            ConflictMode::FillGaps,
+        )
+        .unwrap();
+    assert_eq!(edit_fill.inserted_seconds, 1000);
+
+    // Edit manual segment segs[2] with Overwrite to [2400, 3600)
+    let edit_over = db
+        .update_manual_segment(
+            segs[2].id,
+            reading.id,
+            2400,
+            3600,
+            Some("覆盖更新"),
+            ConflictMode::Overwrite,
+        )
+        .unwrap();
+    assert_eq!(edit_over.trimmed_segments, 2);
+
+    // Delete single segment
+    let removed = db.delete_single_segment(segs[4].id).unwrap();
+    assert_eq!(removed, 1000);
+
+    // Cross-midnight rawStartTs/rawEndTs preservation check
+    let cross_res = db
+        .add_manual_segment(
+            reading.id,
+            85800,
+            87000,
+            Some("跨午夜阅读"),
+            ConflictMode::Overwrite,
+        )
+        .unwrap();
+    assert_eq!(cross_res.inserted_seconds, 1200);
+    let day1 = db.get_timeline_segments(0, 86400).unwrap();
+    let cross_day1 = day1.last().unwrap();
+    assert_eq!((cross_day1.start_ts, cross_day1.end_ts), (85800, 86400));
+    assert_eq!((cross_day1.raw_start_ts, cross_day1.raw_end_ts), (85800, 87000));
+
+    // CSV export includes 来源 and 备注
+    let csv_path = dir.join("export.csv");
+    let exported = db.export_csv(&csv_path, Some(0), Some(90000)).unwrap();
+    assert!(exported >= 4);
+    let csv_text = fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_text.contains("来源,备注"));
+    assert!(csv_text.contains("手动,覆盖更新"));
+    assert!(csv_text.contains("自动,写后端代码"));
 
     let _ = fs::remove_dir_all(&dir);
 }

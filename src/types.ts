@@ -64,7 +64,43 @@ export interface TimelineSegment {
   categoryColor: string;
   startTs: number;
   endTs: number;
+  rawStartTs: number;
+  rawEndTs: number;
   durationSeconds: number;
+  isManual: boolean;
+  note: string | null;
+}
+
+export type ConflictMode = "fill_gaps" | "overwrite";
+
+export interface ExeInspectResult {
+  appKey: string;
+  exeName: string;
+  displayName: string;
+  exePath: string;
+  iconBase64: string | null;
+  existingAppId: number | null;
+  existingAppName: string | null;
+  existingCategoryId: number | null;
+}
+
+export interface ManualSegmentPreview {
+  requestedSeconds: number;
+  overlappingSegments: number;
+  overlappingSeconds: number;
+  gapCount: number;
+  fillableSeconds: number;
+  deletedSegments: number;
+  trimmedSegments: number;
+  splitSegments: number;
+}
+
+export interface ManualSegmentResult {
+  insertedSegments: number;
+  insertedSeconds: number;
+  deletedSegments: number;
+  trimmedSegments: number;
+  splitSegments: number;
 }
 
 export interface AppSettings {

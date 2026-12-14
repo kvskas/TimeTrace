@@ -4,6 +4,9 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Edit3,
+  MessageSquareText,
+  Plus,
   RefreshCw,
   Search,
   Trash2,
@@ -13,6 +16,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { AppIcon } from "../components/AppIcon";
+import { ManualRecordModal } from "../components/ManualRecordModal";
 import type { AppInfo, DeleteRangePreset, TimelineSegment } from "../types";
 import {
   formatClock,
@@ -63,6 +67,22 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
   const [appSearch, setAppSearch] = useState("");
   const [selectedAppId, setSelectedAppId] = useState<number | null>(null);
   const [reassigning, setReassigning] = useState(false);
+
+  // Manual record create / edit modal state
+  const [manualModalState, setManualModalState] = useState<
+    | { open: false }
+    | { open: true; mode: "create"; startTs?: number; endTs?: number; clearBrushOnSave?: boolean }
+    | { open: true; mode: "edit"; seg: TimelineSegment }
+  >({ open: false });
+
+  // Note edit modal state (for auto segments)
+  const [noteTarget, setNoteTarget] = useState<TimelineSegment | null>(null);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [savingNote, setSavingNote] = useState(false);
+
+  // Single segment delete confirm modal state
+  const [deleteTarget, setDeleteTarget] = useState<TimelineSegment | null>(null);
+  const [deletingSingle, setDeletingSingle] = useState(false);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -160,7 +180,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
 
   const segments = useMemo(() => {
     if (!foldShort) return rawSegments;
-    return rawSegments.filter((s) => s.durationSeconds >= 3);
+    return rawSegments.filter((s) => s.isManual || s.durationSeconds >= 3);
   }, [rawSegments, foldShort]);
 
   const foldedCount = rawSegments.length - segments.length;
@@ -190,7 +210,8 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
         return (
           seg.appName.toLowerCase().includes(q) ||
           seg.exeName.toLowerCase().includes(q) ||
-          seg.categoryName.toLowerCase().includes(q)
+          seg.categoryName.toLowerCase().includes(q) ||
+          (seg.note ?? "").toLowerCase().includes(q)
         );
       }
       return true;
@@ -266,6 +287,36 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
     setZoom(ZOOM_LEVELS[next]);
   };
 
+  const handleSaveNote = async () => {
+    if (!noteTarget) return;
+    setSavingNote(true);
+    try {
+      await api.updateSegmentNote(noteTarget.id, noteDraft.trim() || null);
+      onNotify("已保存备注");
+      setNoteTarget(null);
+      await loadSegments();
+    } catch (err) {
+      onNotify(`保存备注失败：${String(err)}`, "error");
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const handleConfirmDeleteSingle = async () => {
+    if (!deleteTarget) return;
+    setDeletingSingle(true);
+    try {
+      const removed = await api.deleteSingleSegment(deleteTarget.id);
+      onNotify(`已删除「${deleteTarget.appName}」的 ${formatDuration(removed)} 记录`);
+      setDeleteTarget(null);
+      await loadSegments();
+    } catch (err) {
+      onNotify(`删除记录失败：${String(err)}`, "error");
+    } finally {
+      setDeletingSingle(false);
+    }
+  };
+
   return (
     <div className="flex h-full flex-col gap-5 overflow-y-auto p-6">
       {/* Header */}
@@ -273,11 +324,19 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
         <div>
           <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">24 小时时间轴</h2>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            当日累计 {formatDuration(totalDaySeconds)} · 鼠标左键拖拽时间轴可框选区间并快捷改归属或删除
+            当日累计 {formatDuration(totalDaySeconds)} · 支持拖拽框选区间、快捷改归属、删除或手动补录记录
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setManualModalState({ open: true, mode: "create" })}
+            className="inline-flex h-8 items-center gap-1 rounded-lg bg-indigo-600 px-3 text-xs font-medium text-white hover:bg-indigo-700"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            手动补录
+          </button>
           <button
             type="button"
             onClick={() => setDateStr((d) => shiftDateStr(d, -1))}
@@ -478,6 +537,22 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
               <button
                 type="button"
                 onClick={() =>
+                  setManualModalState({
+                    open: true,
+                    mode: "create",
+                    startTs: selectionRange.startTs,
+                    endTs: selectionRange.endTs,
+                    clearBrushOnSave: true,
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-700"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                补录此区间
+              </button>
+              <button
+                type="button"
+                onClick={() =>
                   openReassignModal({
                     mode: "range",
                     startTs: selectionRange.startTs,
@@ -536,6 +611,11 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
               <span className="font-semibold text-slate-900 dark:text-slate-100">
                 {hoveredSeg.seg.appName}
               </span>
+              {hoveredSeg.seg.isManual && (
+                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
+                  手动
+                </span>
+              )}
               <span
                 className="rounded px-1.5 py-0.5 text-[10px]"
                 style={{
@@ -552,6 +632,11 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                 {formatDuration(hoveredSeg.seg.durationSeconds)}
               </span>
             </div>
+            {hoveredSeg.seg.note && (
+              <div className="mt-1 max-w-[220px] truncate text-[11px] text-slate-600 dark:text-slate-300">
+                备注：{hoveredSeg.seg.note}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -567,7 +652,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
           </h3>
           <input
             type="text"
-            placeholder="搜索应用名或分类..."
+            placeholder="搜索应用名、分类或备注..."
             value={searchText}
             onChange={(e) => setSearchText(e.target.value)}
             className="h-8 w-52 rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-700 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
@@ -604,9 +689,26 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                           color={seg.categoryColor}
                           size={20}
                         />
-                        <span className="font-medium text-slate-800 dark:text-slate-100">
-                          {seg.appName}
-                        </span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-medium text-slate-800 dark:text-slate-100">
+                              {seg.appName}
+                            </span>
+                            {seg.isManual && (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
+                                手动
+                              </span>
+                            )}
+                          </div>
+                          {seg.note && (
+                            <div
+                              className="max-w-[260px] truncate text-[11px] text-slate-400 dark:text-slate-400"
+                              title={seg.note}
+                            >
+                              {seg.note}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </td>
                     <td className="px-3 py-2">
@@ -631,14 +733,48 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                       {formatDurationCompact(seg.durationSeconds)}
                     </td>
                     <td className="px-3 py-2 text-right">
-                      <button
-                        type="button"
-                        onClick={() => openReassignModal({ mode: "segment", seg })}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-indigo-500/40 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300"
-                      >
-                        <ArrowLeftRight className="h-3 w-3" />
-                        改归属
-                      </button>
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {seg.isManual ? (
+                          <button
+                            type="button"
+                            onClick={() => setManualModalState({ open: true, mode: "edit", seg })}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-indigo-500/40 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300"
+                          >
+                            <Edit3 className="h-3 w-3" />
+                            编辑
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openReassignModal({ mode: "segment", seg })}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-indigo-500/40 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300"
+                            >
+                              <ArrowLeftRight className="h-3 w-3" />
+                              改归属
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNoteTarget(seg);
+                                setNoteDraft(seg.note ?? "");
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-600 dark:border-slate-700 dark:text-slate-300 dark:hover:border-indigo-500/40 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300"
+                            >
+                              <MessageSquareText className="h-3 w-3" />
+                              备注
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(seg)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:border-rose-300 hover:bg-rose-50 dark:border-slate-700 dark:text-rose-400 dark:hover:border-rose-500/40 dark:hover:bg-rose-500/15"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          删除
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -770,6 +906,156 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
               >
                 <ArrowLeftRight className="h-3.5 w-3.5" />
                 {reassigning ? "保存中..." : "确认改归属"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Record Create / Edit Modal */}
+      {manualModalState.open && (
+        <ManualRecordModal
+          open={manualModalState.open}
+          mode={manualModalState.mode}
+          defaultDateStr={dateStr}
+          initialStartTs={
+            manualModalState.mode === "create" ? manualModalState.startTs : undefined
+          }
+          initialEndTs={
+            manualModalState.mode === "create" ? manualModalState.endTs : undefined
+          }
+          editingSegment={manualModalState.mode === "edit" ? manualModalState.seg : null}
+          onClose={() => setManualModalState({ open: false })}
+          onSaved={(msg) => {
+            const shouldClearBrush =
+              manualModalState.mode === "create" && manualModalState.clearBrushOnSave;
+            setManualModalState({ open: false });
+            if (shouldClearBrush) {
+              setBrushStart(null);
+              setBrushEnd(null);
+            }
+            onNotify(msg);
+            void loadSegments();
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Note Edit Modal (Auto Segments) */}
+      {noteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
+          <div className="flex w-full max-w-md flex-col rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  编辑片段备注
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {noteTarget.appName}（{formatClock(noteTarget.startTs)} –{" "}
+                  {formatClock(noteTarget.endTs)}）
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !savingNote && setNoteTarget(null)}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-5">
+              <input
+                type="text"
+                autoFocus
+                maxLength={200}
+                placeholder="输入备注说明（留空表示清除备注）..."
+                value={noteDraft}
+                onChange={(e) => setNoteDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !savingNote) {
+                    void handleSaveNote();
+                  }
+                }}
+                className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-400 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:bg-slate-900"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-slate-100 px-5 py-3 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={savingNote}
+                onClick={() => setNoteTarget(null)}
+                className="h-8 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={savingNote}
+                onClick={() => void handleSaveNote()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                <Check className="h-3.5 w-3.5" />
+                {savingNote ? "保存中..." : "保存备注"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Single Segment Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
+          <div className="flex w-full max-w-md flex-col rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                确认删除此记录片段
+              </h3>
+              <button
+                type="button"
+                onClick={() => !deletingSingle && setDeleteTarget(null)}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-2 p-5 text-xs text-slate-600 dark:text-slate-300">
+              <p>
+                确定要删除{" "}
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                  {deleteTarget.appName}
+                </span>{" "}
+                在{" "}
+                <span className="font-mono font-medium">
+                  {formatClock(deleteTarget.rawStartTs)} – {formatClock(deleteTarget.rawEndTs)}
+                </span>{" "}
+                的完整记录（{formatDuration(deleteTarget.rawEndTs - deleteTarget.rawStartTs)}）吗？
+              </p>
+              {deleteTarget.rawStartTs !== deleteTarget.startTs ||
+              deleteTarget.rawEndTs !== deleteTarget.endTs ? (
+                <p className="rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                  注意：该记录跨越了午夜，删除后相邻日期中的该段记录也会一并移除（此操作不可撤销）。
+                </p>
+              ) : (
+                <p className="text-[11px] text-slate-400">此操作将从数据库物理移除，不可撤销。</p>
+              )}
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-slate-100 px-5 py-3 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={deletingSingle}
+                onClick={() => setDeleteTarget(null)}
+                className="h-8 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={deletingSingle}
+                onClick={() => void handleConfirmDeleteSingle()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {deletingSingle ? "删除中..." : "确认删除"}
               </button>
             </div>
           </div>

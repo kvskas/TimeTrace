@@ -1,17 +1,20 @@
 use crate::bootstrap;
 use crate::models::{
-    AppInfo, AppSettings, AppStat, Category, CategoryStat, DeleteRangePreview, HomeStats,
-    MigrateMode, PatinaImportPreview, PatinaImportResult, ReassignResult, TargetDirCheck,
-    TimelineSegment,
+    AppInfo, AppSettings, AppStat, Category, CategoryStat, ConflictMode, DeleteRangePreview,
+    HomeStats, ManualSegmentPreview, ManualSegmentResult, MigrateMode, PatinaImportPreview,
+    PatinaImportResult, ReassignResult, TargetDirCheck, TimelineSegment,
 };
 use crate::patina_import;
 use chrono::{Local, TimeZone, Utc};
 use parking_lot::Mutex;
-use rusqlite::{backup::Backup, params, Connection, OptionalExtension};
+use rusqlite::{backup::Backup, params, Connection, OptionalExtension, Transaction};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static MANUAL_APP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DB_FILENAME: &str = "timetrace.db";
 pub const UNCATEGORIZED_NAME: &str = "未分类";
@@ -542,6 +545,173 @@ impl Database {
         Ok(app_id)
     }
 
+    pub fn find_app_summary_by_key(
+        &self,
+        app_key: &str,
+    ) -> Result<Option<(i64, String, i64)>, String> {
+        let inner = self.inner.lock();
+        let row: Option<(i64, String, Option<String>, i64)> = inner
+            .conn
+            .query_row(
+                "SELECT id, display_name, custom_alias, category_id FROM apps WHERE app_key = ?1",
+                params![app_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Query app summary failed: {}", e))?;
+
+        Ok(row.map(|(id, display_name, custom_alias, category_id)| {
+            let effective = custom_alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&display_name)
+                .to_string();
+            (id, effective, category_id)
+        }))
+    }
+
+    /// Create or reuse a custom/manual app or exe-backed app for manual time entry.
+    pub fn create_custom_app(
+        &self,
+        name: &str,
+        category_id: i64,
+        exe_path: Option<&str>,
+        exe_name: Option<&str>,
+        icon_base64: Option<&str>,
+    ) -> Result<AppInfo, String> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err("项目名称不能为空".to_string());
+        }
+
+        let inner = self.inner.lock();
+        let cat_exists: Option<i64> = inner
+            .conn
+            .query_row(
+                "SELECT id FROM categories WHERE id = ?1",
+                params![category_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Check category failed: {}", e))?;
+        if cat_exists.is_none() {
+            return Err("所选分类不存在".to_string());
+        }
+
+        let now = Utc::now().timestamp();
+        let cleaned_exe_path = exe_path.map(str::trim).filter(|s| !s.is_empty());
+        let cleaned_exe_name = exe_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                cleaned_exe_path.and_then(|p| {
+                    Path::new(p)
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        .map(str::trim)
+                        .filter(|f| !f.is_empty())
+                        .map(|f| f.to_string())
+                })
+            });
+
+        let app_id = if let Some(resolved_exe_name) = cleaned_exe_name {
+            let app_key = resolved_exe_name.to_lowercase();
+            let existing: Option<(i64, String, Option<String>)> = inner
+                .conn
+                .query_row(
+                    "SELECT id, display_name, icon_base64 FROM apps WHERE app_key = ?1",
+                    params![app_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| format!("Query app by key failed: {}", e))?;
+
+            if let Some((id, existing_display, existing_icon)) = existing {
+                let next_icon = if existing_icon.is_none() {
+                    icon_base64
+                } else {
+                    None
+                };
+                let next_alias: Option<&str> = if trimmed_name != existing_display {
+                    Some(trimmed_name)
+                } else {
+                    None
+                };
+                inner
+                    .conn
+                    .execute(
+                        "UPDATE apps
+                         SET is_ignored = 0,
+                             category_id = ?1,
+                             exe_path = COALESCE(?2, exe_path),
+                             icon_base64 = COALESCE(?3, icon_base64),
+                             custom_alias = COALESCE(?4, custom_alias),
+                             last_seen_at = MAX(last_seen_at, ?5)
+                         WHERE id = ?6",
+                        params![
+                            category_id,
+                            cleaned_exe_path,
+                            next_icon,
+                            next_alias,
+                            now,
+                            id
+                        ],
+                    )
+                    .map_err(|e| format!("Update existing app failed: {}", e))?;
+                id
+            } else {
+                inner
+                    .conn
+                    .execute(
+                        "INSERT INTO apps (app_key, exe_name, display_name, exe_path, icon_base64, category_id, is_ignored, first_seen_at, last_seen_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)",
+                        params![
+                            app_key,
+                            resolved_exe_name,
+                            trimmed_name,
+                            cleaned_exe_path,
+                            icon_base64,
+                            category_id,
+                            now
+                        ],
+                    )
+                    .map_err(|e| format!("Create exe-backed app failed: {}", e))?;
+                inner.conn.last_insert_rowid()
+            }
+        } else {
+            let dup: Option<i64> = inner
+                .conn
+                .query_row(
+                    "SELECT id FROM apps
+                     WHERE app_key LIKE 'manual:%'
+                       AND LOWER(COALESCE(NULLIF(TRIM(custom_alias), ''), display_name)) = LOWER(?1)
+                     LIMIT 1",
+                    params![trimmed_name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Check duplicate custom app failed: {}", e))?;
+            if dup.is_some() {
+                return Err("已存在同名自定义项目，请直接在列表中搜索选择".to_string());
+            }
+            let seq = MANUAL_APP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let app_key = format!("manual:{}_{}", Utc::now().timestamp_millis(), seq);
+            inner
+                .conn
+                .execute(
+                    "INSERT INTO apps (app_key, exe_name, display_name, exe_path, icon_base64, category_id, is_ignored, first_seen_at, last_seen_at)
+                     VALUES (?1, '自定义项目', ?2, NULL, NULL, ?3, 0, ?4, ?4)",
+                    params![app_key, trimmed_name, category_id, now],
+                )
+                .map_err(|e| format!("Create custom app failed: {}", e))?;
+            inner.conn.last_insert_rowid()
+        };
+
+        get_app_info_by_id(&inner.conn, app_id)
+    }
+
     // ==================== Statistics & Timeline ====================
 
     /// Natural-boundary clipped statistics for [start_ts, end_ts).
@@ -701,7 +871,11 @@ impl Database {
                 "SELECT s.id, a.id, a.app_key, a.exe_name, a.display_name, a.custom_alias,
                         a.icon_base64, c.id, c.name, c.color,
                         MAX(s.start_ts, ?1) AS c_start,
-                        MIN(s.end_ts, ?2) AS c_end
+                        MIN(s.end_ts, ?2) AS c_end,
+                        s.start_ts,
+                        s.end_ts,
+                        s.is_manual,
+                        s.note
                  FROM usage_segments s
                  JOIN apps a ON a.id = s.app_id
                  JOIN categories c ON c.id = a.category_id
@@ -736,7 +910,11 @@ impl Database {
                     category_color: row.get(9)?,
                     start_ts: c_start,
                     end_ts: c_end,
+                    raw_start_ts: row.get(12)?,
+                    raw_end_ts: row.get(13)?,
                     duration_seconds: (c_end - c_start).max(0),
+                    is_manual: row.get::<_, i64>(14)? != 0,
+                    note: row.get(15)?,
                 })
             })
             .map_err(|e| format!("Query timeline failed: {}", e))?;
@@ -770,7 +948,7 @@ impl Database {
         let mut split_segments = 0i64;
         let mut total_removed_seconds = 0i64;
 
-        for (_id, _app_id, s, e) in &rows {
+        for (_id, _app_id, s, e, _is_manual, _note) in &rows {
             if *s >= del_start && *e <= del_end {
                 deleted_segments += 1;
                 total_removed_seconds += e - s;
@@ -808,54 +986,13 @@ impl Database {
         let mut inner = self.inner.lock();
         let rows = fetch_overlapping_segments(&inner.conn, del_start, del_end, app_ids)?;
 
-        let mut deleted_segments = 0i64;
-        let mut trimmed_segments = 0i64;
-        let mut split_segments = 0i64;
-        let mut total_removed_seconds = 0i64;
-
         let tx = inner
             .conn
             .transaction()
             .map_err(|e| format!("Begin delete tx failed: {}", e))?;
 
-        for (id, app_id, s, e) in &rows {
-            if *s >= del_start && *e <= del_end {
-                tx.execute("DELETE FROM usage_segments WHERE id = ?1", params![id])
-                    .map_err(|err| format!("Delete segment failed: {}", err))?;
-                deleted_segments += 1;
-                total_removed_seconds += e - s;
-            } else if *s < del_start && *e > del_end {
-                // Split into [s, del_start] and [del_end, e]
-                tx.execute(
-                    "UPDATE usage_segments SET end_ts = ?1 WHERE id = ?2",
-                    params![del_start, id],
-                )
-                .map_err(|err| format!("Split update failed: {}", err))?;
-                tx.execute(
-                    "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
-                    params![app_id, del_end, e],
-                )
-                .map_err(|err| format!("Split insert failed: {}", err))?;
-                split_segments += 1;
-                total_removed_seconds += del_end - del_start;
-            } else if *s < del_start && *e > del_start && *e <= del_end {
-                tx.execute(
-                    "UPDATE usage_segments SET end_ts = ?1 WHERE id = ?2",
-                    params![del_start, id],
-                )
-                .map_err(|err| format!("Trim right failed: {}", err))?;
-                trimmed_segments += 1;
-                total_removed_seconds += e - del_start;
-            } else if *s >= del_start && *s < del_end && *e > del_end {
-                tx.execute(
-                    "UPDATE usage_segments SET start_ts = ?1 WHERE id = ?2",
-                    params![del_end, id],
-                )
-                .map_err(|err| format!("Trim left failed: {}", err))?;
-                trimmed_segments += 1;
-                total_removed_seconds += del_end - s;
-            }
-        }
+        let (deleted_segments, trimmed_segments, split_segments, total_removed_seconds) =
+            overwrite_overlapping_segments(&tx, del_start, del_end, &rows)?;
 
         tx.commit()
             .map_err(|e| format!("Commit delete tx failed: {}", e))?;
@@ -971,7 +1108,7 @@ impl Database {
             .transaction()
             .map_err(|e| format!("Begin reassign range tx failed: {}", e))?;
 
-        for (id, app_id, s, e) in &rows {
+        for (id, app_id, s, e, is_manual, note) in &rows {
             if *app_id == target_app_id {
                 continue;
             }
@@ -992,13 +1129,13 @@ impl Database {
                 )
                 .map_err(|err| format!("Split-left update failed: {}", err))?;
                 tx.execute(
-                    "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
-                    params![target_app_id, range_start, range_end],
+                    "INSERT INTO usage_segments (app_id, start_ts, end_ts, is_manual, note) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![target_app_id, range_start, range_end, is_manual, note],
                 )
                 .map_err(|err| format!("Split-middle insert failed: {}", err))?;
                 tx.execute(
-                    "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
-                    params![app_id, range_end, e],
+                    "INSERT INTO usage_segments (app_id, start_ts, end_ts, is_manual, note) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![app_id, range_end, e, is_manual, note],
                 )
                 .map_err(|err| format!("Split-right insert failed: {}", err))?;
                 affected_segments += 1;
@@ -1012,8 +1149,8 @@ impl Database {
                 )
                 .map_err(|err| format!("Reassign right-overlap trim failed: {}", err))?;
                 tx.execute(
-                    "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
-                    params![target_app_id, range_start, e],
+                    "INSERT INTO usage_segments (app_id, start_ts, end_ts, is_manual, note) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![target_app_id, range_start, e, is_manual, note],
                 )
                 .map_err(|err| format!("Reassign right-overlap insert failed: {}", err))?;
                 affected_segments += 1;
@@ -1027,8 +1164,8 @@ impl Database {
                 )
                 .map_err(|err| format!("Reassign left-overlap trim failed: {}", err))?;
                 tx.execute(
-                    "INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
-                    params![target_app_id, s, range_end],
+                    "INSERT INTO usage_segments (app_id, start_ts, end_ts, is_manual, note) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![target_app_id, s, range_end, is_manual, note],
                 )
                 .map_err(|err| format!("Reassign left-overlap insert failed: {}", err))?;
                 affected_segments += 1;
@@ -1053,6 +1190,244 @@ impl Database {
             affected_segments,
             total_reassigned_seconds,
         })
+    }
+
+    // ==================== Manual Segments ====================
+
+    pub fn preview_manual_segment(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        exclude_segment_id: Option<i64>,
+    ) -> Result<ManualSegmentPreview, String> {
+        validate_manual_range(start_ts, end_ts)?;
+        let inner = self.inner.lock();
+        let rows =
+            fetch_visible_overlapping_segments(&inner.conn, start_ts, end_ts, exclude_segment_id)?;
+        let (_gaps, preview) = compute_gaps_and_stats(start_ts, end_ts, &rows);
+        Ok(preview)
+    }
+
+    pub fn add_manual_segment(
+        &self,
+        app_id: i64,
+        start_ts: i64,
+        end_ts: i64,
+        note: Option<&str>,
+        conflict_mode: ConflictMode,
+    ) -> Result<ManualSegmentResult, String> {
+        validate_manual_range(start_ts, end_ts)?;
+        let cleaned_note = clean_note(note);
+        let mut inner = self.inner.lock();
+        ensure_active_app_exists(&inner.conn, app_id)?;
+
+        let rows = fetch_visible_overlapping_segments(&inner.conn, start_ts, end_ts, None)?;
+        let tx = inner
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin add_manual_segment tx failed: {}", e))?;
+
+        let (inserted_segments, inserted_seconds, deleted_segments, trimmed_segments, split_segments) =
+            match conflict_mode {
+                ConflictMode::FillGaps => {
+                    let (gaps, _preview) = compute_gaps_and_stats(start_ts, end_ts, &rows);
+                    if gaps.is_empty() {
+                        return Err(
+                            "该时间段已被已有记录占满，没有空白时段可填充，请调整时间或切换为「覆盖已有记录」"
+                                .to_string(),
+                        );
+                    }
+                    let mut count = 0i64;
+                    let mut total = 0i64;
+                    for (gs, ge) in gaps {
+                        tx.execute(
+                            "INSERT INTO usage_segments (app_id, start_ts, end_ts, is_manual, note)
+                             VALUES (?1, ?2, ?3, 1, ?4)",
+                            params![app_id, gs, ge, cleaned_note],
+                        )
+                        .map_err(|e| format!("Insert manual gap segment failed: {}", e))?;
+                        count += 1;
+                        total += ge - gs;
+                    }
+                    (count, total, 0, 0, 0)
+                }
+                ConflictMode::Overwrite => {
+                    let (deleted, trimmed, split, _) =
+                        overwrite_overlapping_segments(&tx, start_ts, end_ts, &rows)?;
+                    tx.execute(
+                        "INSERT INTO usage_segments (app_id, start_ts, end_ts, is_manual, note)
+                         VALUES (?1, ?2, ?3, 1, ?4)",
+                        params![app_id, start_ts, end_ts, cleaned_note],
+                    )
+                    .map_err(|e| format!("Insert manual segment failed: {}", e))?;
+                    (1, end_ts - start_ts, deleted, trimmed, split)
+                }
+            };
+
+        tx.execute(
+            "UPDATE apps
+             SET first_seen_at = MIN(first_seen_at, ?1),
+                 last_seen_at = MAX(last_seen_at, ?2)
+             WHERE id = ?3",
+            params![start_ts, end_ts, app_id],
+        )
+        .map_err(|e| format!("Update app seen range failed: {}", e))?;
+
+        tx.commit()
+            .map_err(|e| format!("Commit add_manual_segment tx failed: {}", e))?;
+        let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+
+        Ok(ManualSegmentResult {
+            inserted_segments,
+            inserted_seconds,
+            deleted_segments,
+            trimmed_segments,
+            split_segments,
+        })
+    }
+
+    pub fn update_manual_segment(
+        &self,
+        segment_id: i64,
+        app_id: i64,
+        start_ts: i64,
+        end_ts: i64,
+        note: Option<&str>,
+        conflict_mode: ConflictMode,
+    ) -> Result<ManualSegmentResult, String> {
+        validate_manual_range(start_ts, end_ts)?;
+        let cleaned_note = clean_note(note);
+        let mut inner = self.inner.lock();
+        ensure_active_app_exists(&inner.conn, app_id)?;
+
+        let is_manual: Option<i64> = inner
+            .conn
+            .query_row(
+                "SELECT is_manual FROM usage_segments WHERE id = ?1",
+                params![segment_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Query segment failed: {}", e))?;
+        match is_manual {
+            None => return Err("记录片段不存在".to_string()),
+            Some(0) => return Err("仅手动添加的记录支持编辑起止时间".to_string()),
+            Some(_) => {}
+        }
+
+        let rows =
+            fetch_visible_overlapping_segments(&inner.conn, start_ts, end_ts, Some(segment_id))?;
+        let tx = inner
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin update_manual_segment tx failed: {}", e))?;
+
+        let (inserted_segments, inserted_seconds, deleted_segments, trimmed_segments, split_segments) =
+            match conflict_mode {
+                ConflictMode::FillGaps => {
+                    let (gaps, _preview) = compute_gaps_and_stats(start_ts, end_ts, &rows);
+                    if gaps.is_empty() {
+                        return Err(
+                            "该时间段已被已有记录占满，没有空白时段可填充，请调整时间或切换为「覆盖已有记录」"
+                                .to_string(),
+                        );
+                    }
+                    let (first_s, first_e) = gaps[0];
+                    tx.execute(
+                        "UPDATE usage_segments
+                         SET app_id = ?1, start_ts = ?2, end_ts = ?3, note = ?4
+                         WHERE id = ?5",
+                        params![app_id, first_s, first_e, cleaned_note, segment_id],
+                    )
+                    .map_err(|e| format!("Update manual segment failed: {}", e))?;
+
+                    let mut count = 1i64;
+                    let mut total = first_e - first_s;
+                    for &(gs, ge) in &gaps[1..] {
+                        tx.execute(
+                            "INSERT INTO usage_segments (app_id, start_ts, end_ts, is_manual, note)
+                             VALUES (?1, ?2, ?3, 1, ?4)",
+                            params![app_id, gs, ge, cleaned_note],
+                        )
+                        .map_err(|e| format!("Insert extra manual gap segment failed: {}", e))?;
+                        count += 1;
+                        total += ge - gs;
+                    }
+                    (count, total, 0, 0, 0)
+                }
+                ConflictMode::Overwrite => {
+                    let (deleted, trimmed, split, _) =
+                        overwrite_overlapping_segments(&tx, start_ts, end_ts, &rows)?;
+                    tx.execute(
+                        "UPDATE usage_segments
+                         SET app_id = ?1, start_ts = ?2, end_ts = ?3, note = ?4
+                         WHERE id = ?5",
+                        params![app_id, start_ts, end_ts, cleaned_note, segment_id],
+                    )
+                    .map_err(|e| format!("Update manual segment failed: {}", e))?;
+                    (1, end_ts - start_ts, deleted, trimmed, split)
+                }
+            };
+
+        tx.execute(
+            "UPDATE apps
+             SET first_seen_at = MIN(first_seen_at, ?1),
+                 last_seen_at = MAX(last_seen_at, ?2)
+             WHERE id = ?3",
+            params![start_ts, end_ts, app_id],
+        )
+        .map_err(|e| format!("Update app seen range failed: {}", e))?;
+
+        tx.commit()
+            .map_err(|e| format!("Commit update_manual_segment tx failed: {}", e))?;
+        let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+
+        Ok(ManualSegmentResult {
+            inserted_segments,
+            inserted_seconds,
+            deleted_segments,
+            trimmed_segments,
+            split_segments,
+        })
+    }
+
+    pub fn update_segment_note(&self, segment_id: i64, note: Option<&str>) -> Result<(), String> {
+        let cleaned_note = clean_note(note);
+        let inner = self.inner.lock();
+        let changed = inner
+            .conn
+            .execute(
+                "UPDATE usage_segments SET note = ?1 WHERE id = ?2",
+                params![cleaned_note, segment_id],
+            )
+            .map_err(|e| format!("Update segment note failed: {}", e))?;
+        if changed == 0 {
+            return Err("记录片段不存在".to_string());
+        }
+        let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(())
+    }
+
+    pub fn delete_single_segment(&self, segment_id: i64) -> Result<i64, String> {
+        let inner = self.inner.lock();
+        let seg: Option<(i64, i64)> = inner
+            .conn
+            .query_row(
+                "SELECT start_ts, end_ts FROM usage_segments WHERE id = ?1",
+                params![segment_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Query segment failed: {}", e))?;
+        let Some((s, e)) = seg else {
+            return Err("记录片段不存在".to_string());
+        };
+        inner
+            .conn
+            .execute("DELETE FROM usage_segments WHERE id = ?1", params![segment_id])
+            .map_err(|err| format!("Delete segment failed: {}", err))?;
+        let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok((e - s).max(0))
     }
 
     // ==================== Export & Migration ====================
@@ -1094,7 +1469,8 @@ impl Database {
         }
 
         let mut sql = String::from(
-            "SELECT s.start_ts, s.end_ts, a.display_name, a.custom_alias, a.exe_name, c.name
+            "SELECT s.start_ts, s.end_ts, a.display_name, a.custom_alias, a.exe_name, c.name,
+                    s.is_manual, s.note
              FROM usage_segments s
              JOIN apps a ON a.id = s.app_id
              JOIN categories c ON c.id = a.category_id
@@ -1128,6 +1504,8 @@ impl Database {
             "应用名称",
             "可执行文件",
             "分类",
+            "来源",
+            "备注",
         ])
         .map_err(|e| format!("Write CSV header failed: {}", e))?;
 
@@ -1150,11 +1528,14 @@ impl Database {
             let alias: Option<String> = row.get(3).map_err(|e| e.to_string())?;
             let exe_name: String = row.get(4).map_err(|e| e.to_string())?;
             let category_name: String = row.get(5).map_err(|e| e.to_string())?;
+            let is_manual: i64 = row.get(6).map_err(|e| e.to_string())?;
+            let note: Option<String> = row.get(7).map_err(|e| e.to_string())?;
             let app_name = alias
                 .as_deref()
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .unwrap_or(&display_name);
+            let source_label = if is_manual != 0 { "手动" } else { "自动" };
 
             let start_str = format_local_ts(s);
             let end_str = format_local_ts(e);
@@ -1165,6 +1546,8 @@ impl Database {
                 app_name,
                 exe_name.as_str(),
                 category_name.as_str(),
+                source_label,
+                note.as_deref().unwrap_or(""),
             ])
             .map_err(|err| format!("Write CSV record failed: {}", err))?;
             count += 1;
@@ -1314,7 +1697,9 @@ fn init_schema(conn: &Connection) -> Result<i64, String> {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
             start_ts INTEGER NOT NULL,
-            end_ts INTEGER NOT NULL
+            end_ts INTEGER NOT NULL,
+            is_manual INTEGER NOT NULL DEFAULT 0,
+            note TEXT
         );
 
         CREATE INDEX IF NOT EXISTS idx_segments_time ON usage_segments(start_ts, end_ts);
@@ -1326,6 +1711,8 @@ fn init_schema(conn: &Connection) -> Result<i64, String> {
         );",
     )
     .map_err(|e| format!("Failed to initialize database schema: {}", e))?;
+
+    ensure_usage_segments_columns(conn)?;
 
     let now = Utc::now().timestamp();
     let existing_count: i64 = conn
@@ -1391,14 +1778,118 @@ fn init_schema(conn: &Connection) -> Result<i64, String> {
     Ok(uncat_id)
 }
 
+fn ensure_usage_segments_columns(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(usage_segments)")
+        .map_err(|e| format!("Inspect usage_segments columns failed: {}", e))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("Read usage_segments columns failed: {}", e))?;
+    let mut has_is_manual = false;
+    let mut has_note = false;
+    for col in cols {
+        let name = col.map_err(|e| format!("Read column name failed: {}", e))?;
+        if name == "is_manual" {
+            has_is_manual = true;
+        } else if name == "note" {
+            has_note = true;
+        }
+    }
+    if !has_is_manual {
+        conn.execute(
+            "ALTER TABLE usage_segments ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("Migrate usage_segments.is_manual failed: {}", e))?;
+    }
+    if !has_note {
+        conn.execute("ALTER TABLE usage_segments ADD COLUMN note TEXT", [])
+            .map_err(|e| format!("Migrate usage_segments.note failed: {}", e))?;
+    }
+    Ok(())
+}
+
+fn get_app_info_by_id(conn: &Connection, app_id: i64) -> Result<AppInfo, String> {
+    conn.query_row(
+        "SELECT a.id, a.app_key, a.exe_name, a.display_name, a.custom_alias, a.exe_path,
+                a.icon_base64, a.category_id, c.name, c.color, a.is_ignored,
+                a.first_seen_at, a.last_seen_at,
+                COALESCE((SELECT SUM(MAX(0, s.end_ts - s.start_ts)) FROM usage_segments s WHERE s.app_id = a.id), 0) AS total_seconds
+         FROM apps a
+         JOIN categories c ON c.id = a.category_id
+         WHERE a.id = ?1",
+        params![app_id],
+        |row| {
+            let display_name: String = row.get(3)?;
+            let custom_alias: Option<String> = row.get(4)?;
+            let effective_name = custom_alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&display_name)
+                .to_string();
+            Ok(AppInfo {
+                id: row.get(0)?,
+                app_key: row.get(1)?,
+                exe_name: row.get(2)?,
+                display_name,
+                custom_alias,
+                effective_name,
+                exe_path: row.get(5)?,
+                icon_base64: row.get(6)?,
+                category_id: row.get(7)?,
+                category_name: row.get(8)?,
+                category_color: row.get(9)?,
+                is_ignored: row.get::<_, i64>(10)? != 0,
+                first_seen_at: row.get(11)?,
+                last_seen_at: row.get(12)?,
+                total_seconds: row.get(13)?,
+            })
+        },
+    )
+    .map_err(|e| format!("Load app info failed: {}", e))
+}
+
+fn validate_manual_range(start_ts: i64, end_ts: i64) -> Result<(), String> {
+    if end_ts <= start_ts {
+        return Err("结束时间必须晚于开始时间".to_string());
+    }
+    if end_ts > Utc::now().timestamp() {
+        return Err("结束时间不能晚于当前时刻".to_string());
+    }
+    Ok(())
+}
+
+fn clean_note(note: Option<&str>) -> Option<&str> {
+    note.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn ensure_active_app_exists(conn: &Connection, app_id: i64) -> Result<(), String> {
+    let ignored: Option<i64> = conn
+        .query_row(
+            "SELECT is_ignored FROM apps WHERE id = ?1",
+            params![app_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Check app failed: {}", e))?;
+    match ignored {
+        None => Err("目标应用或项目不存在".to_string()),
+        Some(v) if v != 0 => Err("该应用已被加入忽略列表，请先取消忽略后再补录".to_string()),
+        Some(_) => Ok(()),
+    }
+}
+
+type SegmentMetaRow = (i64, i64, i64, i64, i64, Option<String>);
+
 fn fetch_overlapping_segments(
     conn: &Connection,
     del_start: i64,
     del_end: i64,
     app_ids: Option<&[i64]>,
-) -> Result<Vec<(i64, i64, i64, i64)>, String> {
+) -> Result<Vec<SegmentMetaRow>, String> {
     let mut sql = String::from(
-        "SELECT id, app_id, start_ts, end_ts FROM usage_segments
+        "SELECT id, app_id, start_ts, end_ts, is_manual, note FROM usage_segments
          WHERE end_ts > ?1 AND start_ts < ?2",
     );
     if let Some(ids) = app_ids {
@@ -1412,13 +1903,21 @@ fn fetch_overlapping_segments(
             .join(",");
         sql.push_str(&format!(" AND app_id IN ({})", id_list));
     }
+    sql.push_str(" ORDER BY start_ts ASC, end_ts ASC");
 
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("Prepare overlapping segments failed: {}", e))?;
     let rows = stmt
         .query_map(params![del_start, del_end], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
         })
         .map_err(|e| format!("Query overlapping segments failed: {}", e))?;
 
@@ -1427,6 +1926,173 @@ fn fetch_overlapping_segments(
         result.push(r.map_err(|e| format!("Read overlap row failed: {}", e))?);
     }
     Ok(result)
+}
+
+fn fetch_visible_overlapping_segments(
+    conn: &Connection,
+    start_ts: i64,
+    end_ts: i64,
+    exclude_segment_id: Option<i64>,
+) -> Result<Vec<SegmentMetaRow>, String> {
+    let mut sql = String::from(
+        "SELECT s.id, s.app_id, s.start_ts, s.end_ts, s.is_manual, s.note
+         FROM usage_segments s
+         JOIN apps a ON a.id = s.app_id
+         WHERE a.is_ignored = 0
+           AND s.end_ts > ?1
+           AND s.start_ts < ?2",
+    );
+    if let Some(ex_id) = exclude_segment_id {
+        sql.push_str(&format!(" AND s.id != {}", ex_id));
+    }
+    sql.push_str(" ORDER BY s.start_ts ASC, s.end_ts ASC");
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("Prepare visible overlapping segments failed: {}", e))?;
+    let rows = stmt
+        .query_map(params![start_ts, end_ts], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .map_err(|e| format!("Query visible overlapping segments failed: {}", e))?;
+
+    let mut result = Vec::new();
+    for r in rows {
+        result.push(r.map_err(|e| format!("Read visible overlap row failed: {}", e))?);
+    }
+    Ok(result)
+}
+
+fn compute_gaps_and_stats(
+    start_ts: i64,
+    end_ts: i64,
+    rows: &[SegmentMetaRow],
+) -> (Vec<(i64, i64)>, ManualSegmentPreview) {
+    let requested_seconds = (end_ts - start_ts).max(0);
+    let mut deleted_segments = 0i64;
+    let mut trimmed_segments = 0i64;
+    let mut split_segments = 0i64;
+    let mut clipped: Vec<(i64, i64)> = Vec::with_capacity(rows.len());
+
+    for (_id, _app_id, s, e, _is_manual, _note) in rows {
+        if *s >= start_ts && *e <= end_ts {
+            deleted_segments += 1;
+        } else if *s < start_ts && *e > end_ts {
+            split_segments += 1;
+        } else if (*s < start_ts && *e > start_ts && *e <= end_ts)
+            || (*s >= start_ts && *s < end_ts && *e > end_ts)
+        {
+            trimmed_segments += 1;
+        }
+        let cs = (*s).max(start_ts);
+        let ce = (*e).min(end_ts);
+        if ce > cs {
+            clipped.push((cs, ce));
+        }
+    }
+
+    clipped.sort_by_key(|&(cs, ce)| (cs, ce));
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (cs, ce) in clipped {
+        if let Some(last) = merged.last_mut() {
+            if cs <= last.1 {
+                last.1 = last.1.max(ce);
+                continue;
+            }
+        }
+        merged.push((cs, ce));
+    }
+
+    let overlapping_seconds: i64 = merged.iter().map(|(s, e)| e - s).sum();
+    let mut gaps: Vec<(i64, i64)> = Vec::new();
+    let mut cursor = start_ts;
+    for (os, oe) in merged {
+        if os > cursor {
+            gaps.push((cursor, os));
+        }
+        cursor = cursor.max(oe);
+    }
+    if cursor < end_ts {
+        gaps.push((cursor, end_ts));
+    }
+    let fillable_seconds: i64 = gaps.iter().map(|(s, e)| e - s).sum();
+
+    let preview = ManualSegmentPreview {
+        requested_seconds,
+        overlapping_segments: rows.len() as i64,
+        overlapping_seconds,
+        gap_count: gaps.len() as i64,
+        fillable_seconds,
+        deleted_segments,
+        trimmed_segments,
+        split_segments,
+    };
+    (gaps, preview)
+}
+
+fn overwrite_overlapping_segments(
+    tx: &Transaction<'_>,
+    range_start: i64,
+    range_end: i64,
+    rows: &[SegmentMetaRow],
+) -> Result<(i64, i64, i64, i64), String> {
+    let mut deleted_segments = 0i64;
+    let mut trimmed_segments = 0i64;
+    let mut split_segments = 0i64;
+    let mut total_removed_seconds = 0i64;
+
+    for (id, app_id, s, e, is_manual, note) in rows {
+        if *s >= range_start && *e <= range_end {
+            tx.execute("DELETE FROM usage_segments WHERE id = ?1", params![id])
+                .map_err(|err| format!("Delete segment failed: {}", err))?;
+            deleted_segments += 1;
+            total_removed_seconds += e - s;
+        } else if *s < range_start && *e > range_end {
+            tx.execute(
+                "UPDATE usage_segments SET end_ts = ?1 WHERE id = ?2",
+                params![range_start, id],
+            )
+            .map_err(|err| format!("Split update failed: {}", err))?;
+            tx.execute(
+                "INSERT INTO usage_segments (app_id, start_ts, end_ts, is_manual, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![app_id, range_end, e, is_manual, note],
+            )
+            .map_err(|err| format!("Split insert failed: {}", err))?;
+            split_segments += 1;
+            total_removed_seconds += range_end - range_start;
+        } else if *s < range_start && *e > range_start && *e <= range_end {
+            tx.execute(
+                "UPDATE usage_segments SET end_ts = ?1 WHERE id = ?2",
+                params![range_start, id],
+            )
+            .map_err(|err| format!("Trim right failed: {}", err))?;
+            trimmed_segments += 1;
+            total_removed_seconds += e - range_start;
+        } else if *s >= range_start && *s < range_end && *e > range_end {
+            tx.execute(
+                "UPDATE usage_segments SET start_ts = ?1 WHERE id = ?2",
+                params![range_end, id],
+            )
+            .map_err(|err| format!("Trim left failed: {}", err))?;
+            trimmed_segments += 1;
+            total_removed_seconds += range_end - s;
+        }
+    }
+
+    Ok((
+        deleted_segments,
+        trimmed_segments,
+        split_segments,
+        total_removed_seconds,
+    ))
 }
 
 fn backup_conn_to_path(src: &Connection, dest_path: &Path) -> Result<(), String> {

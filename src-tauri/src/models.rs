@@ -82,7 +82,54 @@ pub struct TimelineSegment {
     pub category_color: String,
     pub start_ts: i64,
     pub end_ts: i64,
+    pub raw_start_ts: i64,
+    pub raw_end_ts: i64,
     pub duration_seconds: i64,
+    pub is_manual: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictMode {
+    FillGaps,
+    Overwrite,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExeInspectResult {
+    pub app_key: String,
+    pub exe_name: String,
+    pub display_name: String,
+    pub exe_path: String,
+    pub icon_base64: Option<String>,
+    pub existing_app_id: Option<i64>,
+    pub existing_app_name: Option<String>,
+    pub existing_category_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualSegmentPreview {
+    pub requested_seconds: i64,
+    pub overlapping_segments: i64,
+    pub overlapping_seconds: i64,
+    pub gap_count: i64,
+    pub fillable_seconds: i64,
+    pub deleted_segments: i64,
+    pub trimmed_segments: i64,
+    pub split_segments: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualSegmentResult {
+    pub inserted_segments: i64,
+    pub inserted_seconds: i64,
+    pub deleted_segments: i64,
+    pub trimmed_segments: i64,
+    pub split_segments: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

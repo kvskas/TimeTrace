@@ -663,3 +663,44 @@ unsafe fn hicon_to_png_data_url(hicon: HICON) -> Option<String> {
     }
     result
 }
+
+/// Inspect a local executable path and extract `(app_key, exe_name, display_name, icon_base64)`.
+pub fn inspect_exe_path(exe_path: &str) -> Result<(String, String, String, Option<String>), String> {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() {
+        return Err("可执行文件路径不能为空".to_string());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_file() {
+        return Err("所选可执行文件不存在或无法访问".to_string());
+    }
+    let exe_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "无法解析可执行文件名".to_string())?
+        .to_string();
+    let app_key = exe_name.to_lowercase();
+    let fallback_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&exe_name)
+        .to_string();
+
+    #[cfg(windows)]
+    {
+        let display_name = extract_file_description(trimmed)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_name);
+        let icon_base64 = extract_icon_png_data_url(trimmed);
+        Ok((app_key, exe_name, display_name, icon_base64))
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok((app_key, exe_name, fallback_name, None))
+    }
+}
