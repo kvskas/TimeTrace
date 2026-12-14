@@ -1,6 +1,6 @@
 [package]
 name = "timetrace"
-version = "0.1.1"
+version = "0.1.2"
 description = "TimeTrace - Local Windows PC Usage Time Tracker"
 authors = ["TimeTrace"]
 edition = "2021"
