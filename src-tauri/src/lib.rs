@@ -4,7 +4,7 @@ mod commands;
 pub mod db;
 pub mod models;
 pub mod patina_import;
-mod tracker;
+pub mod tracker;
 
 use commands::AppState;
 use db::Database;

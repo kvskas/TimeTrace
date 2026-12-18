@@ -38,6 +38,68 @@ struct TrackerState {
     active: Option<ActiveSegment>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundKind {
+    App { is_active_fullscreen: bool },
+    DesktopOrShell,
+    HiddenOrInvalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverrideKind {
+    None,
+    Gamepad,
+    HiddenForeground,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FallbackDecision {
+    pub override_kind: OverrideKind,
+    pub allow_silent_prev_override: bool,
+    pub use_any_prev_active_pid: bool,
+}
+
+/// Decides whether to fall back to a visible monitor-filling active app when the foreground
+/// window is hidden/invalid or when a gamepad is actively driving a background game.
+pub fn decide_fullscreen_fallback(
+    fg_kind: ForegroundKind,
+    prev_override: OverrideKind,
+    gamepad_only_active: bool,
+    kb_mouse_idle_secs: u64,
+) -> Option<FallbackDecision> {
+    let gamepad_driving =
+        gamepad_only_active || (prev_override == OverrideKind::Gamepad && kb_mouse_idle_secs >= 3);
+
+    match fg_kind {
+        ForegroundKind::HiddenOrInvalid => Some(FallbackDecision {
+            override_kind: if gamepad_driving {
+                OverrideKind::Gamepad
+            } else {
+                OverrideKind::HiddenForeground
+            },
+            allow_silent_prev_override: true,
+            use_any_prev_active_pid: true,
+        }),
+        ForegroundKind::App {
+            is_active_fullscreen: true,
+        } => None,
+        ForegroundKind::DesktopOrShell
+        | ForegroundKind::App {
+            is_active_fullscreen: false,
+        } => {
+            if gamepad_driving {
+                Some(FallbackDecision {
+                    override_kind: OverrideKind::Gamepad,
+                    allow_silent_prev_override: gamepad_only_active,
+                    use_any_prev_active_pid: false,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
 struct ActiveSegment {
     segment_id: Option<i64>,
     app_id: i64,
@@ -45,7 +107,7 @@ struct ActiveSegment {
     app_name: String,
     pid: u32,
     exe_path: Option<String>,
-    is_gamepad_override: bool,
+    override_kind: OverrideKind,
     start_ts: i64,
     last_db_write_ts: i64,
     last_checkpoint_ts: i64,
@@ -314,42 +376,67 @@ fn tick_once(
             st.is_idle = false;
         }
 
-        // Inspect current foreground app and apply gamepad background fullscreen override if needed
-        let fg = win32_app::get_foreground_app();
-        let prev_override_pid = st
+        // Inspect current foreground window and apply fullscreen fallback when needed
+        let fg_res = win32_app::inspect_foreground_window();
+        let prev_override = st
             .active
             .as_ref()
-            .filter(|a| a.is_gamepad_override)
-            .map(|a| a.pid);
-        let gamepad_driving = activity.is_gamepad_only_active()
-            || (prev_override_pid.is_some() && activity.kb_mouse_idle_secs >= 3);
+            .map(|a| a.override_kind)
+            .unwrap_or(OverrideKind::None);
+        let gamepad_only_active = activity.is_gamepad_only_active();
+        let gamepad_driving_hint = gamepad_only_active
+            || (prev_override == OverrideKind::Gamepad && activity.kb_mouse_idle_secs >= 3);
 
-        let (effective_app, used_override) = if gamepad_driving {
-            let snap = audio_snap.get_or_insert_with(audio::snapshot_active_audio);
-            let fg_is_active_fullscreen = fg
-                .as_ref()
-                .map(|a| a.is_monitor_filling && snap.matches_process(a.pid, a.exe_path.as_deref()))
-                .unwrap_or(false);
-            if !fg_is_active_fullscreen {
+        let (fg_app, fg_kind) = match fg_res {
+            win32_app::ForegroundResolution::App(info) => {
+                let is_active_fullscreen = if info.is_monitor_filling && gamepad_driving_hint {
+                    let snap = audio_snap.get_or_insert_with(audio::snapshot_active_audio);
+                    snap.matches_process(info.pid, info.exe_path.as_deref())
+                } else {
+                    false
+                };
+                (Some(info), ForegroundKind::App { is_active_fullscreen })
+            }
+            win32_app::ForegroundResolution::DesktopOrShell => {
+                (None, ForegroundKind::DesktopOrShell)
+            }
+            win32_app::ForegroundResolution::HiddenOrInvalid => {
+                (None, ForegroundKind::HiddenOrInvalid)
+            }
+        };
+
+        let (effective_app, used_override) = match decide_fullscreen_fallback(
+            fg_kind,
+            prev_override,
+            gamepad_only_active,
+            activity.kb_mouse_idle_secs,
+        ) {
+            Some(decision) => {
+                let prev_pid = if decision.use_any_prev_active_pid {
+                    st.active.as_ref().map(|a| a.pid)
+                } else {
+                    st.active
+                        .as_ref()
+                        .filter(|a| a.override_kind == OverrideKind::Gamepad)
+                        .map(|a| a.pid)
+                };
+                let snap = audio_snap.get_or_insert_with(audio::snapshot_active_audio);
                 match win32_app::find_gamepad_override_app(
-                    fg.as_ref().map(|a| a.pid),
-                    prev_override_pid,
-                    activity.is_gamepad_only_active(),
+                    fg_app.as_ref().map(|a| a.pid),
+                    prev_pid,
+                    decision.allow_silent_prev_override,
                     snap,
                 ) {
-                    Some(overridden) => (Some(overridden), true),
-                    None => (fg, false),
+                    Some(overridden) => (Some(overridden), decision.override_kind),
+                    None => (fg_app, OverrideKind::None),
                 }
-            } else {
-                (fg, false)
             }
-        } else {
-            (fg, false)
+            None => (fg_app, OverrideKind::None),
         };
 
         match effective_app {
             None => {
-                // Desktop or filtered system shell
+                // Desktop, filtered system shell, or hidden/invalid foreground with no fullscreen fallback
                 finalize_active_segment(&shared.db, &mut st.active, now, false);
             }
             Some(app) => {
@@ -363,7 +450,7 @@ fn tick_once(
                     if let Some(ref mut seg) = st.active {
                         // Refresh pid/path in case user switched to another window of the same app
                         seg.pid = app.pid;
-                        seg.is_gamepad_override = used_override;
+                        seg.override_kind = used_override;
                         if app.exe_path.is_some() {
                             seg.exe_path = app.exe_path.clone();
                         }
@@ -409,7 +496,7 @@ fn tick_once(
                                 app_name: app.display_name,
                                 pid: app.pid,
                                 exe_path: app.exe_path,
-                                is_gamepad_override: used_override,
+                                override_kind: used_override,
                                 start_ts: now,
                                 last_db_write_ts: now,
                                 last_checkpoint_ts: now,

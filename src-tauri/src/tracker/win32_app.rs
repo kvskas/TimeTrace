@@ -76,6 +76,55 @@ pub struct ForegroundAppInfo {
     pub is_monitor_filling: bool,
 }
 
+#[derive(Debug, Clone)]
+pub enum ForegroundResolution {
+    App(ForegroundAppInfo),
+    DesktopOrShell,
+    HiddenOrInvalid,
+}
+
+/// Returns whether a foreground window's visibility, minimized state, and bounding rectangle
+/// represent a real, user-visible window rather than a hidden/tray/degenerate ghost window.
+pub fn is_trackable_foreground_state(
+    is_visible: bool,
+    is_iconic: bool,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> bool {
+    if !is_visible || is_iconic {
+        return false;
+    }
+    let width = (right as i64) - (left as i64);
+    let height = (bottom as i64) - (top as i64);
+    width > 1 && height > 1
+}
+
+#[cfg(windows)]
+unsafe fn is_trackable_foreground_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let is_visible = IsWindowVisible(hwnd).as_bool();
+    let is_iconic = IsIconic(hwnd).as_bool();
+    if !is_visible || is_iconic {
+        return false;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return false;
+    }
+    is_trackable_foreground_state(
+        is_visible,
+        is_iconic,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+    )
+}
+
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 static NAME_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
@@ -87,11 +136,26 @@ fn name_cache() -> &'static Mutex<HashMap<String, String>> {
     NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Inspect the current Windows foreground window and classify it as a trackable app,
+/// desktop/system shell, or hidden/minimized/degenerate ghost window.
 #[cfg(windows)]
-pub fn get_foreground_app() -> Option<ForegroundAppInfo> {
+pub fn inspect_foreground_window() -> ForegroundResolution {
     unsafe {
         let hwnd = GetForegroundWindow();
-        resolve_window_app_info(hwnd, false).map(|(info, _)| info)
+        if hwnd.0.is_null() {
+            return ForegroundResolution::HiddenOrInvalid;
+        }
+        let class_name = get_window_class_name(hwnd);
+        if DESKTOP_WINDOW_CLASSES.iter().any(|c| *c == class_name) {
+            return ForegroundResolution::DesktopOrShell;
+        }
+        if !is_trackable_foreground_window(hwnd) {
+            return ForegroundResolution::HiddenOrInvalid;
+        }
+        match resolve_window_app_info(hwnd, false) {
+            Some((info, _)) => ForegroundResolution::App(info),
+            None => ForegroundResolution::DesktopOrShell,
+        }
     }
 }
 
@@ -302,8 +366,8 @@ pub fn find_gamepad_override_app(
 }
 
 #[cfg(not(windows))]
-pub fn get_foreground_app() -> Option<ForegroundAppInfo> {
-    None
+pub fn inspect_foreground_window() -> ForegroundResolution {
+    ForegroundResolution::DesktopOrShell
 }
 
 #[cfg(not(windows))]
