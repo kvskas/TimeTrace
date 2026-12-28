@@ -1006,3 +1006,158 @@ fn test_music_stats_plugin_template_and_capabilities() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_media_cleanup_single_play_and_orphan_cover_gc() {
+    use timetrace_lib::media_covers;
+
+    let dir = temp_db_dir("media_cleanup");
+    let db = Database::open(dir.clone()).unwrap();
+
+    // Default settings: enabled = true, retention_days = 30
+    let defaults = db.get_media_retention_settings().unwrap();
+    assert!(defaults.enabled);
+    assert_eq!(defaults.retention_days, 30);
+
+    // Clamping bounds
+    let low = db.set_media_retention_settings(true, 0).unwrap();
+    assert_eq!(low.retention_days, 1);
+    let high = db.set_media_retention_settings(false, 9999).unwrap();
+    assert!(!high.enabled);
+    assert_eq!(high.retention_days, 3650);
+    db.set_media_retention_settings(true, 30).unwrap();
+
+    let (music_id, _) = db
+        .upsert_app("spotify.exe", "spotify.exe", "Spotify", None, None, 1000)
+        .unwrap();
+    // Audio segment must remain completely untouched
+    db.insert_audio_segment(music_id, 1000, 5000).unwrap();
+
+    let now_ts: i64 = 100 * 86_400;
+    let old_ts = now_ts - 40 * 86_400;
+    let recent_ts = now_ts - 2 * 86_400;
+
+    // Distinct valid image bytes for 4 covers
+    let c_unique_old = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 1, 1];
+    let c_shared = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 2, 2, 2];
+    let c_repeat = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 3, 3, 3];
+    let c_active = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 4, 4, 4];
+
+    let k_unique_old = media_covers::save_cover_bytes(&dir, &c_unique_old).unwrap().unwrap();
+    let k_shared = media_covers::save_cover_bytes(&dir, &c_shared).unwrap().unwrap();
+    let k_repeat = media_covers::save_cover_bytes(&dir, &c_repeat).unwrap().unwrap();
+    let k_active = media_covers::save_cover_bytes(&dir, &c_active).unwrap().unwrap();
+
+    // 1. Expired single-play with unique cover -> MUST be deleted + cover GC'd
+    db.insert_media_play(
+        Some(music_id),
+        "Spotify.exe",
+        "One Hit Old",
+        "Artist 1",
+        "Album 1",
+        Some(&k_unique_old),
+        old_ts - 120,
+        old_ts,
+    )
+    .unwrap();
+
+    // 2. Expired single-play sharing cover with a recent track -> row deleted, shared cover KEPT
+    db.insert_media_play(
+        Some(music_id),
+        "Spotify.exe",
+        "Old Shared Track",
+        "Artist 2",
+        "Shared Album",
+        Some(&k_shared),
+        old_ts - 120,
+        old_ts,
+    )
+    .unwrap();
+    db.insert_media_play(
+        Some(music_id),
+        "Spotify.exe",
+        "Recent Shared Track",
+        "Artist 2",
+        "Shared Album",
+        Some(&k_shared),
+        recent_ts - 120,
+        recent_ts,
+    )
+    .unwrap();
+
+    // 3. Played once 40d ago AND once 2d ago (case/whitespace variant) -> TOTAL = 2, MUST NOT delete
+    db.insert_media_play(
+        Some(music_id),
+        "Spotify.exe",
+        "Favorite Song",
+        "Fav Artist",
+        "Fav Album",
+        Some(&k_repeat),
+        old_ts - 120,
+        old_ts,
+    )
+    .unwrap();
+    db.insert_media_play(
+        Some(music_id),
+        "Spotify.exe",
+        "  favorite song ",
+        "fav artist",
+        "FAV ALBUM",
+        Some(&k_repeat),
+        recent_ts - 120,
+        recent_ts,
+    )
+    .unwrap();
+
+    // Disabled scheduled run does nothing
+    db.set_media_retention_settings(false, 30).unwrap();
+    assert!(db
+        .maybe_run_scheduled_media_cleanup(now_ts, Some(&k_active))
+        .unwrap()
+        .is_none());
+    db.set_media_retention_settings(true, 30).unwrap();
+
+    // Preview matches: 2 eligible plays ("One Hit Old" + "Old Shared Track"), 1 orphan cover (k_unique_old; k_active preserved!)
+    let preview = db
+        .preview_media_cleanup(now_ts, 30, Some(&k_active))
+        .unwrap();
+    assert_eq!(preview.eligible_plays, 2);
+    assert_eq!(preview.orphan_covers, 1);
+    assert_eq!(preview.reclaimable_bytes, c_unique_old.len() as u64);
+
+    // Scheduled run executes
+    let res = db
+        .maybe_run_scheduled_media_cleanup(now_ts, Some(&k_active))
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.deleted_plays, 2);
+    assert_eq!(res.deleted_covers, 1);
+    assert_eq!(res.reclaimed_bytes, c_unique_old.len() as u64);
+
+    // Second scheduled run within 24h is throttled
+    assert!(db
+        .maybe_run_scheduled_media_cleanup(now_ts + 3600, Some(&k_active))
+        .unwrap()
+        .is_none());
+
+    // Verify DB contents and files
+    let remaining_plays = db.query_media_plays(None, None, None).unwrap();
+    assert_eq!(remaining_plays.len(), 3);
+    assert!(remaining_plays.iter().all(|p| p.title != "One Hit Old"));
+    assert!(remaining_plays.iter().all(|p| p.title != "Old Shared Track"));
+
+    let covers_dir = media_covers::media_covers_dir(&dir);
+    assert!(!covers_dir.join(&k_unique_old).exists());
+    assert!(covers_dir.join(&k_shared).exists());
+    assert!(covers_dir.join(&k_repeat).exists());
+    assert!(covers_dir.join(&k_active).exists());
+
+    // Audio segments untouched
+    let audio = db
+        .query_audio_segments_lightweight(None, None, None)
+        .unwrap();
+    assert_eq!(audio.len(), 1);
+    assert_eq!(audio[0].duration_seconds, 4000);
+
+    let _ = fs::remove_dir_all(&dir);
+}

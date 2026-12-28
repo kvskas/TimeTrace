@@ -12,6 +12,9 @@ import type {
   HomeStats,
   ManualSegmentPreview,
   ManualSegmentResult,
+  MediaCleanupPreview,
+  MediaCleanupResult,
+  MediaRetentionSettings,
   MigrateMode,
   NowPlayingInfo,
   PatinaImportPreview,
@@ -342,6 +345,25 @@ export const api = {
 
   setPluginMediaTrackedApps: (appKeys: string[]) =>
     invoke<string[]>("set_plugin_media_tracked_apps", { appKeys }),
+
+  getPluginMediaRetentionSettings: () =>
+    invoke<MediaRetentionSettings>("get_plugin_media_retention_settings"),
+
+  setPluginMediaRetentionSettings: (enabled: boolean, retentionDays: number) =>
+    invoke<MediaRetentionSettings>("set_plugin_media_retention_settings", {
+      enabled,
+      retentionDays,
+    }),
+
+  previewPluginMediaCleanup: (retentionDays?: number | null) =>
+    invoke<MediaCleanupPreview>("preview_plugin_media_cleanup", {
+      retentionDays: retentionDays ?? null,
+    }),
+
+  runPluginMediaCleanup: (retentionDays?: number | null) =>
+    invoke<MediaCleanupResult>("run_plugin_media_cleanup", {
+      retentionDays: retentionDays ?? null,
+    }),
 
   openPluginsDir: () => invoke<void>("open_plugins_dir"),
 

@@ -1,9 +1,10 @@
 use crate::bootstrap;
 use crate::models::{
     AppInfo, AppSettings, AppStat, Category, CategoryStat, ConflictMode, DeleteRangePreview,
-    HomeStats, ManualSegmentPreview, ManualSegmentResult, MigrateMode, PatinaImportPreview,
-    PatinaImportResult, PluginAudioSegment, PluginMediaPlay, PluginSegment, ReassignResult,
-    TargetDirCheck, TimelineSegment,
+    HomeStats, ManualSegmentPreview, ManualSegmentResult, MediaCleanupPreview, MediaCleanupResult,
+    MediaRetentionSettings, MigrateMode, PatinaImportPreview, PatinaImportResult,
+    PluginAudioSegment, PluginMediaPlay, PluginSegment, ReassignResult, TargetDirCheck,
+    TimelineSegment,
 };
 use crate::patina_import;
 use chrono::{Local, TimeZone, Utc};
@@ -477,6 +478,143 @@ impl Database {
         Ok(list)
     }
 
+    /// Preview how many single-play expired tracks and orphan cover files would be cleaned up.
+    pub fn preview_media_cleanup(
+        &self,
+        now_ts: i64,
+        retention_days: u32,
+        active_cover_hash: Option<&str>,
+    ) -> Result<MediaCleanupPreview, String> {
+        let days = retention_days.clamp(1, 3650) as i64;
+        let cutoff = now_ts.saturating_sub(days.saturating_mul(86_400));
+
+        let (eligible_count, remaining_hashes, data_dir) = {
+            let inner = self.inner.lock();
+            let eligible_ids = query_eligible_single_play_ids(&inner.conn, cutoff)?;
+            let eligible_set: HashSet<i64> = eligible_ids.iter().copied().collect();
+
+            let mut stmt = inner
+                .conn
+                .prepare("SELECT id, cover_hash FROM media_plays WHERE cover_hash IS NOT NULL")
+                .map_err(|e| format!("Prepare cover ref scan failed: {}", e))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| format!("Query cover refs failed: {}", e))?;
+
+            let mut remaining = HashSet::new();
+            for r in rows {
+                let (id, hash) = r.map_err(|e| format!("Read cover ref failed: {}", e))?;
+                if !eligible_set.contains(&id) {
+                    remaining.insert(hash);
+                }
+            }
+            if let Some(active) = active_cover_hash {
+                let trimmed = active.trim();
+                if !trimmed.is_empty() {
+                    remaining.insert(trimmed.to_string());
+                }
+            }
+            (eligible_ids.len(), remaining, inner.data_dir.clone())
+        };
+
+        let orphans = crate::media_covers::find_orphan_covers(&data_dir, &remaining_hashes);
+        let reclaimable_bytes: u64 = orphans.iter().map(|(_, sz)| *sz).sum();
+
+        Ok(MediaCleanupPreview {
+            eligible_plays: eligible_count,
+            orphan_covers: orphans.len(),
+            reclaimable_bytes,
+        })
+    }
+
+    /// Delete single-play expired tracks (`COUNT(*) = 1` across all history and `MAX(end_ts) < cutoff`),
+    /// record `last_media_cleanup_ts`, and remove unreferenced cover files from `media_covers/`.
+    pub fn execute_media_cleanup(
+        &self,
+        now_ts: i64,
+        retention_days: u32,
+        active_cover_hash: Option<&str>,
+    ) -> Result<MediaCleanupResult, String> {
+        let days = retention_days.clamp(1, 3650) as i64;
+        let cutoff = now_ts.saturating_sub(days.saturating_mul(86_400));
+
+        let (deleted_plays, remaining_hashes, data_dir) = {
+            let mut inner = self.inner.lock();
+            let eligible_ids = query_eligible_single_play_ids(&inner.conn, cutoff)?;
+            let tx = inner
+                .conn
+                .transaction()
+                .map_err(|e| format!("Begin media cleanup tx failed: {}", e))?;
+
+            let mut deleted = 0usize;
+            for id in &eligible_ids {
+                deleted += tx
+                    .execute("DELETE FROM media_plays WHERE id = ?1", params![id])
+                    .map_err(|e| format!("Delete expired media play failed: {}", e))?;
+            }
+
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('last_media_cleanup_ts', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![now_ts.to_string()],
+            )
+            .map_err(|e| format!("Update last_media_cleanup_ts failed: {}", e))?;
+
+            let mut remaining = HashSet::new();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT DISTINCT cover_hash FROM media_plays WHERE cover_hash IS NOT NULL",
+                    )
+                    .map_err(|e| format!("Prepare remaining cover query failed: {}", e))?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| format!("Query remaining covers failed: {}", e))?;
+                for r in rows {
+                    remaining.insert(r.map_err(|e| format!("Read remaining cover failed: {}", e))?);
+                }
+            }
+            if let Some(active) = active_cover_hash {
+                let trimmed = active.trim();
+                if !trimmed.is_empty() {
+                    remaining.insert(trimmed.to_string());
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| format!("Commit media cleanup tx failed: {}", e))?;
+
+            (deleted, remaining, inner.data_dir.clone())
+        };
+
+        let (deleted_covers, reclaimed_bytes) =
+            crate::media_covers::delete_orphan_covers(&data_dir, &remaining_hashes);
+
+        Ok(MediaCleanupResult {
+            deleted_plays,
+            deleted_covers,
+            reclaimed_bytes,
+        })
+    }
+
+    /// Run scheduled media cleanup if enabled and at least 24 hours elapsed since last run.
+    pub fn maybe_run_scheduled_media_cleanup(
+        &self,
+        now_ts: i64,
+        active_cover_hash: Option<&str>,
+    ) -> Result<Option<MediaCleanupResult>, String> {
+        let settings = self.get_media_retention_settings()?;
+        if !settings.enabled {
+            return Ok(None);
+        }
+        let last_ts = self.get_last_media_cleanup_ts()?;
+        if last_ts > 0 && now_ts - last_ts < 86_400 {
+            return Ok(None);
+        }
+        let res = self.execute_media_cleanup(now_ts, settings.retention_days, active_cover_hash)?;
+        Ok(Some(res))
+    }
+
     // ==================== Settings ====================
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
@@ -585,6 +723,47 @@ impl Database {
             .map_err(|e| format!("Serialize media_tracked_app_keys failed: {}", e))?;
         self.set_setting("media_tracked_app_keys", &json)?;
         Ok(sorted)
+    }
+
+    pub fn get_media_retention_settings(&self) -> Result<MediaRetentionSettings, String> {
+        let enabled = self
+            .get_setting("media_prune_enabled")?
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let retention_days = self
+            .get_setting("media_prune_days")?
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(30)
+            .clamp(1, 3650);
+        Ok(MediaRetentionSettings {
+            enabled,
+            retention_days,
+        })
+    }
+
+    pub fn set_media_retention_settings(
+        &self,
+        enabled: bool,
+        retention_days: u32,
+    ) -> Result<MediaRetentionSettings, String> {
+        let clamped = retention_days.clamp(1, 3650);
+        self.set_setting("media_prune_enabled", if enabled { "true" } else { "false" })?;
+        self.set_setting("media_prune_days", &clamped.to_string())?;
+        Ok(MediaRetentionSettings {
+            enabled,
+            retention_days: clamped,
+        })
+    }
+
+    pub fn get_last_media_cleanup_ts(&self) -> Result<i64, String> {
+        Ok(self
+            .get_setting("last_media_cleanup_ts")?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0))
+    }
+
+    pub fn set_last_media_cleanup_ts(&self, ts: i64) -> Result<(), String> {
+        self.set_setting("last_media_cleanup_ts", &ts.to_string())
     }
 
     // ==================== Categories ====================
@@ -2210,6 +2389,8 @@ fn init_schema(conn: &Connection) -> Result<i64, String> {
         ("idle_threshold_minutes", "5"),
         ("show_tray_icon", "true"),
         ("theme", "system"),
+        ("media_prune_enabled", "true"),
+        ("media_prune_days", "30"),
     ];
     for (k, v) in default_settings {
         conn.execute(
@@ -2582,5 +2763,33 @@ fn copy_dir_if_exists(src: &Path, dst: &Path) {
             }
         }
     }
+}
+
+fn query_eligible_single_play_ids(conn: &Connection, cutoff_ts: i64) -> Result<Vec<i64>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id
+             FROM media_plays m
+             JOIN (
+                 SELECT LOWER(TRIM(title)) AS t,
+                        LOWER(TRIM(artist)) AS ar,
+                        LOWER(TRIM(album)) AS al
+                 FROM media_plays
+                 GROUP BY LOWER(TRIM(title)), LOWER(TRIM(artist)), LOWER(TRIM(album))
+                 HAVING COUNT(*) = 1 AND MAX(end_ts) < ?1
+             ) g
+               ON LOWER(TRIM(m.title)) = g.t
+              AND LOWER(TRIM(m.artist)) = g.ar
+              AND LOWER(TRIM(m.album)) = g.al",
+        )
+        .map_err(|e| format!("Prepare eligible single-play query failed: {}", e))?;
+    let rows = stmt
+        .query_map(params![cutoff_ts], |row| row.get::<_, i64>(0))
+        .map_err(|e| format!("Query eligible single-play ids failed: {}", e))?;
+    let mut ids = Vec::new();
+    for r in rows {
+        ids.push(r.map_err(|e| format!("Read eligible id failed: {}", e))?);
+    }
+    Ok(ids)
 }
 

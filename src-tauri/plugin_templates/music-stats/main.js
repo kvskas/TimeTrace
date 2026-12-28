@@ -76,6 +76,9 @@
     mediaPlays: [],
     coverCache: new Map(),
     nowPlaying: null,
+    mediaRetention: { enabled: true, retentionDays: 30 },
+    draftRetention: null,
+    cleanupConfirmArmed: false,
     computed: null,
     draftConfig: null,
     activeModalTab: "pool",
@@ -129,6 +132,13 @@
     const m = Math.floor(sec / 60);
     const s = sec % 60;
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  function formatBytes(bytes) {
+    const b = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+    if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${Math.round(b)} B`;
   }
 
   function toDateStr(d) {
@@ -822,6 +832,16 @@
 
       await ensureCoversLoaded(state.mediaPlays);
 
+      try {
+        const ret = await TT.getMediaRetentionSettings();
+        if (ret && typeof ret.enabled === "boolean" && Number.isFinite(ret.retentionDays)) {
+          state.mediaRetention = {
+            enabled: ret.enabled,
+            retentionDays: Math.max(1, Math.min(3650, Math.round(ret.retentionDays))),
+          };
+        }
+      } catch (_) {}
+
       state.computed = computeAnalytics();
       render();
     } catch (err) {
@@ -1028,6 +1048,12 @@
     const container = $("media-content");
     const filterBar = $("album-filter-bar");
     const media = c.media;
+    const hintEl = $("media-hint");
+    if (hintEl) {
+      hintEl.textContent = state.mediaRetention.enabled
+        ? `来自音乐池应用的 SMTC 本地记录（单曲满 10 秒归档 · 自动清理：>${state.mediaRetention.retentionDays} 天且仅听 1 次）`
+        : "来自音乐池应用的 SMTC 本地记录（单曲满 10 秒归档 · 已关闭单次曲目自动清理）";
+    }
 
     if (state.selectedAlbumKey) {
       const alb = media.albums.find((a) => a.key === state.selectedAlbumKey);
@@ -1509,7 +1535,23 @@
 
   function openModal() {
     state.draftConfig = JSON.parse(JSON.stringify(state.config));
+    state.draftRetention = {
+      enabled: Boolean(state.mediaRetention.enabled),
+      retentionDays: state.mediaRetention.retentionDays || 30,
+    };
+    state.cleanupConfirmArmed = false;
     state.activeModalTab = "pool";
+    const box = $("cleanup-preview-box");
+    if (box) {
+      box.classList.add("hidden");
+      box.className = "cleanup-preview-box hidden";
+      box.textContent = "";
+    }
+    const runBtn = $("btn-run-cleanup");
+    if (runBtn) {
+      runBtn.classList.remove("confirming");
+      runBtn.textContent = "立即清理";
+    }
     renderModal();
     $("modal-backdrop").classList.remove("hidden");
     $("settings-modal").classList.remove("hidden");
@@ -1517,8 +1559,31 @@
 
   function closeModal() {
     state.draftConfig = null;
+    state.draftRetention = null;
+    state.cleanupConfirmArmed = false;
     $("modal-backdrop").classList.add("hidden");
     $("settings-modal").classList.add("hidden");
+  }
+
+  function renderRetentionControls() {
+    if (!state.draftRetention) return;
+    $("media-prune-enabled").checked = Boolean(state.draftRetention.enabled);
+    $("media-prune-days").value = String(state.draftRetention.retentionDays);
+    document.querySelectorAll("#prune-presets .preset-chip").forEach((chip) => {
+      chip.classList.toggle(
+        "active",
+        Number(chip.dataset.days) === state.draftRetention.retentionDays
+      );
+    });
+  }
+
+  function resetCleanupConfirm() {
+    state.cleanupConfirmArmed = false;
+    const runBtn = $("btn-run-cleanup");
+    if (runBtn) {
+      runBtn.classList.remove("confirming");
+      runBtn.textContent = "立即清理";
+    }
   }
 
   function renderModal() {
@@ -1560,6 +1625,7 @@
     $("merge-gap-range").value = String(state.draftConfig.mergeGapMinutes);
     $("merge-gap-number").value = String(state.draftConfig.mergeGapMinutes);
     renderTagLibrary();
+    renderRetentionControls();
   }
 
   function renderAppPoolList() {
@@ -1770,14 +1836,98 @@
       $("new-tag-input").value = "";
       renderTagLibrary();
     });
+    $("media-prune-enabled").addEventListener("change", () => {
+      if (!state.draftRetention) return;
+      state.draftRetention.enabled = $("media-prune-enabled").checked;
+    });
+    $("media-prune-days").addEventListener("change", () => {
+      if (!state.draftRetention) return;
+      const v = Math.max(1, Math.min(3650, Math.round(Number($("media-prune-days").value) || 30)));
+      state.draftRetention.retentionDays = v;
+      resetCleanupConfirm();
+      renderRetentionControls();
+    });
+    document.querySelectorAll("#prune-presets .preset-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        if (!state.draftRetention) return;
+        state.draftRetention.retentionDays = Number(chip.dataset.days) || 30;
+        resetCleanupConfirm();
+        renderRetentionControls();
+      });
+    });
+    $("btn-preview-cleanup").addEventListener("click", async () => {
+      if (!state.draftRetention) return;
+      const box = $("cleanup-preview-box");
+      try {
+        const preview = await TT.previewMediaCleanup(state.draftRetention.retentionDays);
+        box.classList.remove("hidden", "is-warn", "is-ok");
+        if (preview.eligiblePlays === 0 && preview.orphanCovers === 0) {
+          box.classList.add("is-ok");
+          box.textContent = `当前没有超过 ${state.draftRetention.retentionDays} 天且仅听 1 次的曲目，也没有孤立封面需要清理。`;
+        } else {
+          box.classList.add("is-warn");
+          box.textContent = `预览：将删除 ${preview.eligiblePlays} 条曲目记录、回收 ${preview.orphanCovers} 张孤立封面（约释放 ${formatBytes(preview.reclaimableBytes)}）。`;
+        }
+      } catch (err) {
+        box.classList.remove("hidden", "is-ok");
+        box.classList.add("is-warn");
+        box.textContent = `预览失败: ${err.message || err}`;
+      }
+    });
+    $("btn-run-cleanup").addEventListener("click", async () => {
+      if (!state.draftRetention) return;
+      const runBtn = $("btn-run-cleanup");
+      const box = $("cleanup-preview-box");
+      if (!state.cleanupConfirmArmed) {
+        try {
+          const preview = await TT.previewMediaCleanup(state.draftRetention.retentionDays);
+          box.classList.remove("hidden", "is-warn", "is-ok");
+          if (preview.eligiblePlays === 0 && preview.orphanCovers === 0) {
+            box.classList.add("is-ok");
+            box.textContent = `当前没有超过 ${state.draftRetention.retentionDays} 天且仅听 1 次的曲目或孤立封面需要清理。`;
+            return;
+          }
+          box.classList.add("is-warn");
+          box.textContent = `待确认：将删除 ${preview.eligiblePlays} 条曲目记录、回收 ${preview.orphanCovers} 张孤立封面（约 ${formatBytes(preview.reclaimableBytes)}）。再次点击「确认清理」立即执行。`;
+          state.cleanupConfirmArmed = true;
+          runBtn.classList.add("confirming");
+          runBtn.textContent = "确认清理";
+        } catch (err) {
+          showToast(`预览失败: ${err.message || err}`);
+        }
+        return;
+      }
+      try {
+        const res = await TT.runMediaCleanup(state.draftRetention.retentionDays);
+        resetCleanupConfirm();
+        state.coverCache.clear();
+        box.classList.remove("hidden", "is-warn");
+        box.classList.add("is-ok");
+        box.textContent = `已清理 ${res.deletedPlays} 条曲目记录、回收 ${res.deletedCovers} 张封面，释放 ${formatBytes(res.reclaimedBytes)}。`;
+        await loadAllData();
+        showToast(`已释放 ${formatBytes(res.reclaimedBytes)} 空间`);
+      } catch (err) {
+        resetCleanupConfirm();
+        showToast(`清理失败: ${err.message || err}`);
+      }
+    });
     $("btn-save-modal").addEventListener("click", async () => {
       if (!state.draftConfig) return;
       state.config = normalizeConfig(state.draftConfig);
       await TT.storage.set(state.config);
+      if (state.draftRetention) {
+        try {
+          const saved = await TT.setMediaRetentionSettings(
+            state.draftRetention.enabled,
+            state.draftRetention.retentionDays
+          );
+          state.mediaRetention = saved;
+        } catch (_) {}
+      }
       await syncTrackedAppsToHost();
       closeModal();
       await Promise.all([loadAllData(), pollNowPlaying()]);
-      showToast("已保存音乐池并同步 SMTC 白名单");
+      showToast("已保存音乐池、SMTC 白名单与清理策略");
     });
 
     window.addEventListener("resize", () => {

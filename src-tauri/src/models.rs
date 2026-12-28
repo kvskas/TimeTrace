@@ -305,3 +305,26 @@ pub struct NowPlayingInfo {
     pub cover_data_url: Option<String>,
     pub started_at_ts: Option<i64>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaRetentionSettings {
+    pub enabled: bool,
+    pub retention_days: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaCleanupPreview {
+    pub eligible_plays: usize,
+    pub orphan_covers: usize,
+    pub reclaimable_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaCleanupResult {
+    pub deleted_plays: usize,
+    pub deleted_covers: usize,
+    pub reclaimed_bytes: u64,
+}

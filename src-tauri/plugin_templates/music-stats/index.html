@@ -269,7 +269,7 @@
 
     <div class="modal-tabs">
       <button type="button" data-tab="pool" class="tab-btn active">音乐池（同时作为 SMTC 白名单）</button>
-      <button type="button" data-tab="rules" class="tab-btn">标签与会话规则</button>
+      <button type="button" data-tab="rules" class="tab-btn">标签与清理规则</button>
     </div>
 
     <div class="modal-body">
@@ -313,6 +313,36 @@
             <button type="button" id="btn-add-tag" class="btn btn-secondary">新增标签</button>
           </div>
           <div id="tag-library-list" class="tag-lib-list"></div>
+        </div>
+
+        <div class="modal-section cleanup-section">
+          <div class="cleanup-head">
+            <div class="section-label" style="margin-bottom:0;">单次曲目自动清理（节省空间）</div>
+            <label class="toggle-inline">
+              <input type="checkbox" id="media-prune-enabled" checked />
+              <span>启用自动清理</span>
+            </label>
+          </div>
+          <p class="section-desc">
+            全历史仅播放 1 次且超过设定天数的曲目将在启动及每 24 小时自动清理，并回收孤立专辑封面（不影响总听歌时长）。保存设置不会立即静默删除，可先点击下方预览。
+          </p>
+          <div class="cleanup-days-row">
+            <span class="gap-unit">保留天数：</span>
+            <input type="number" id="media-prune-days" class="text-input number-input" min="1" max="3650" value="30" />
+            <span class="gap-unit">天</span>
+            <div class="preset-chips" id="prune-presets">
+              <button type="button" class="preset-chip" data-days="7">7天</button>
+              <button type="button" class="preset-chip" data-days="30">30天</button>
+              <button type="button" class="preset-chip" data-days="90">90天</button>
+              <button type="button" class="preset-chip" data-days="180">180天</button>
+              <button type="button" class="preset-chip" data-days="365">365天</button>
+            </div>
+          </div>
+          <div class="cleanup-actions">
+            <button type="button" id="btn-preview-cleanup" class="btn btn-secondary btn-sm">预览可清理空间</button>
+            <button type="button" id="btn-run-cleanup" class="btn btn-danger btn-sm">立即清理</button>
+          </div>
+          <div id="cleanup-preview-box" class="cleanup-preview-box hidden"></div>
         </div>
       </div>
     </div>

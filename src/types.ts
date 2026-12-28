@@ -256,3 +256,20 @@ export interface NowPlayingInfo {
   coverDataUrl: string | null;
   startedAtTs: number | null;
 }
+
+export interface MediaRetentionSettings {
+  enabled: boolean;
+  retentionDays: number;
+}
+
+export interface MediaCleanupPreview {
+  eligiblePlays: number;
+  orphanCovers: number;
+  reclaimableBytes: number;
+}
+
+export interface MediaCleanupResult {
+  deletedPlays: number;
+  deletedCovers: number;
+  reclaimedBytes: number;
+}

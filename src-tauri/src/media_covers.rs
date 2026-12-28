@@ -149,3 +149,50 @@ pub fn load_covers_as_data_urls(data_dir: &Path, keys: &[String]) -> HashMap<Str
     }
     result
 }
+
+/// List cover files in `data_dir/media_covers/` whose validated filename is not in `referenced_hashes`.
+pub fn find_orphan_covers(
+    data_dir: &Path,
+    referenced_hashes: &HashSet<String>,
+) -> Vec<(PathBuf, u64)> {
+    let dir = media_covers_dir(data_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut orphans = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if !validate_cover_key(&name) {
+            continue;
+        }
+        if !referenced_hashes.contains(&name) {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            orphans.push((path, size));
+        }
+    }
+    orphans
+}
+
+/// Physically delete orphan cover files not present in `referenced_hashes`.
+/// Returns `(deleted_count, reclaimed_bytes)`.
+pub fn delete_orphan_covers(
+    data_dir: &Path,
+    referenced_hashes: &HashSet<String>,
+) -> (usize, u64) {
+    let orphans = find_orphan_covers(data_dir, referenced_hashes);
+    let mut deleted = 0usize;
+    let mut reclaimed = 0u64;
+    for (path, size) in orphans {
+        if fs::remove_file(&path).is_ok() {
+            deleted += 1;
+            reclaimed += size;
+        }
+    }
+    (deleted, reclaimed)
+}

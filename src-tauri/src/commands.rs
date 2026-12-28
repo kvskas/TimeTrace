@@ -3,10 +3,10 @@ use crate::db::Database;
 use crate::media_covers;
 use crate::models::{
     AppInfo, AppSettings, BuiltinPluginTemplate, Category, ConflictMode, DeleteRangePreview,
-    ExeInspectResult, HomeStats, ManualSegmentPreview, ManualSegmentResult, MigrateMode,
-    NowPlayingInfo, PatinaImportPreview, PatinaImportResult, PluginAudioSegment, PluginBundle,
-    PluginInfo, PluginMediaPlay, PluginSegment, ReassignResult, TargetDirCheck, TimelineSegment,
-    TrackingStatus,
+    ExeInspectResult, HomeStats, ManualSegmentPreview, ManualSegmentResult, MediaCleanupPreview,
+    MediaCleanupResult, MediaRetentionSettings, MigrateMode, NowPlayingInfo, PatinaImportPreview,
+    PatinaImportResult, PluginAudioSegment, PluginBundle, PluginInfo, PluginMediaPlay,
+    PluginSegment, ReassignResult, TargetDirCheck, TimelineSegment, TrackingStatus,
 };
 use crate::plugins;
 use crate::tracker::{win32_app, TrackerController};
@@ -625,6 +625,60 @@ pub fn set_plugin_media_tracked_apps(
         .tracker
         .set_media_tracked_app_keys(saved.iter().cloned().collect());
     Ok(saved)
+}
+
+#[tauri::command]
+pub fn get_plugin_media_retention_settings(
+    state: State<'_, AppState>,
+) -> Result<MediaRetentionSettings, String> {
+    state.db.get_media_retention_settings()
+}
+
+#[tauri::command]
+pub fn set_plugin_media_retention_settings(
+    state: State<'_, AppState>,
+    enabled: bool,
+    retention_days: u32,
+) -> Result<MediaRetentionSettings, String> {
+    state
+        .db
+        .set_media_retention_settings(enabled, retention_days)
+}
+
+#[tauri::command]
+pub fn preview_plugin_media_cleanup(
+    state: State<'_, AppState>,
+    retention_days: Option<u32>,
+) -> Result<MediaCleanupPreview, String> {
+    state.tracker.flush_now();
+    let days = match retention_days {
+        Some(d) => d,
+        None => state.db.get_media_retention_settings()?.retention_days,
+    };
+    let active_cover = state.tracker.active_cover_hash();
+    state.db.preview_media_cleanup(
+        chrono::Utc::now().timestamp(),
+        days,
+        active_cover.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn run_plugin_media_cleanup(
+    state: State<'_, AppState>,
+    retention_days: Option<u32>,
+) -> Result<MediaCleanupResult, String> {
+    state.tracker.flush_now();
+    let days = match retention_days {
+        Some(d) => d,
+        None => state.db.get_media_retention_settings()?.retention_days,
+    };
+    let active_cover = state.tracker.active_cover_hash();
+    state.db.execute_media_cleanup(
+        chrono::Utc::now().timestamp(),
+        days,
+        active_cover.as_deref(),
+    )
 }
 
 #[tauri::command]

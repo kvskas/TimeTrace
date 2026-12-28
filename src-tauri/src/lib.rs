@@ -48,6 +48,7 @@ pub fn run() {
 
     let data_dir = bootstrap::resolve_data_dir().expect("Failed to resolve TimeTrace data directory");
     let db = Arc::new(Database::open(data_dir).expect("Failed to initialize TimeTrace database"));
+    let _ = db.maybe_run_scheduled_media_cleanup(chrono::Utc::now().timestamp(), None);
     let initial_settings = db
         .get_settings(autostart::is_autostart_enabled())
         .unwrap_or(models::AppSettings {
@@ -199,6 +200,10 @@ pub fn run() {
             commands::get_plugin_media_covers,
             commands::get_plugin_media_tracked_apps,
             commands::set_plugin_media_tracked_apps,
+            commands::get_plugin_media_retention_settings,
+            commands::set_plugin_media_retention_settings,
+            commands::preview_plugin_media_cleanup,
+            commands::run_plugin_media_cleanup,
             commands::open_plugins_dir,
             commands::quit_app,
         ])

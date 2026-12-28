@@ -21,6 +21,7 @@ const AUDIO_MIN_DURATION_SECS: i64 = 3;
 const AUDIO_SILENCE_GRACE_SECS: i64 = 3;
 const MEDIA_MIN_PERSIST_SECS: i64 = 10;
 const MEDIA_SILENCE_GRACE_SECS: i64 = 5;
+const MEDIA_CLEANUP_CHECK_INTERVAL_SECS: i64 = 3600;
 
 #[derive(Clone)]
 pub struct TrackerController {
@@ -51,6 +52,7 @@ struct TrackerState {
     active_audio: HashMap<String, ActiveAudioSegment>,
     active_media: Option<ActiveMediaTrack>,
     last_audio_poll_ts: i64,
+    last_cleanup_check_ts: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +171,7 @@ impl TrackerController {
                 active_audio: HashMap::new(),
                 active_media: None,
                 last_audio_poll_ts: 0,
+                last_cleanup_check_ts: 0,
             }),
             idle_threshold_minutes: AtomicU32::new(initial_idle_minutes.clamp(1, 60)),
             audio_tracking_enabled: AtomicBool::new(false),
@@ -258,6 +261,23 @@ impl TrackerController {
             return None;
         }
         self.inner.now_playing.lock().clone()
+    }
+
+    pub fn active_cover_hash(&self) -> Option<String> {
+        let from_track = self
+            .inner
+            .state
+            .lock()
+            .active_media
+            .as_ref()
+            .and_then(|m| m.cover_hash.clone());
+        from_track.or_else(|| {
+            self.inner
+                .now_playing
+                .lock()
+                .as_ref()
+                .and_then(|np| np.cover_hash.clone())
+        })
     }
 
     pub fn is_paused(&self) -> bool {
@@ -401,6 +421,34 @@ fn tracker_loop(shared: Arc<TrackerShared>, rx: Receiver<power::WinEvent>) {
         }
 
         tick_once(&shared, &mut input_monitor, got_event);
+
+        // Hourly lightweight check for scheduled daily single-play media cleanup
+        let now = Utc::now().timestamp();
+        let active_cover_to_check = {
+            let mut st = shared.state.lock();
+            if now - st.last_cleanup_check_ts >= MEDIA_CLEANUP_CHECK_INTERVAL_SECS {
+                st.last_cleanup_check_ts = now;
+                let cover = st
+                    .active_media
+                    .as_ref()
+                    .and_then(|m| m.cover_hash.clone());
+                Some(cover)
+            } else {
+                None
+            }
+        };
+        if let Some(cover_opt) = active_cover_to_check {
+            let active_cover = cover_opt.or_else(|| {
+                shared
+                    .now_playing
+                    .lock()
+                    .as_ref()
+                    .and_then(|np| np.cover_hash.clone())
+            });
+            let _ = shared
+                .db
+                .maybe_run_scheduled_media_cleanup(now, active_cover.as_deref());
+        }
     }
 }
 

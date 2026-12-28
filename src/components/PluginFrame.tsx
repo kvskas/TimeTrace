@@ -33,6 +33,10 @@ const RPC_PERMISSION_MAP: Record<string, string | null> = {
   getMediaCovers: "media:read",
   getMediaTrackedApps: "media:read",
   setMediaTrackedApps: "media:read",
+  getMediaRetentionSettings: "media:read",
+  setMediaRetentionSettings: "media:read",
+  previewMediaCleanup: "media:read",
+  runMediaCleanup: "media:read",
   "storage.get": "storage",
   "storage.set": "storage",
 };
@@ -163,6 +167,18 @@ function buildBridgeScript(params: {
     },
     setMediaTrackedApps: function(appKeys) {
       return call("setMediaTrackedApps", { appKeys: Array.isArray(appKeys) ? appKeys : [] });
+    },
+    getMediaRetentionSettings: function() {
+      return call("getMediaRetentionSettings");
+    },
+    setMediaRetentionSettings: function(enabled, retentionDays) {
+      return call("setMediaRetentionSettings", { enabled: Boolean(enabled), retentionDays: retentionDays });
+    },
+    previewMediaCleanup: function(retentionDays) {
+      return call("previewMediaCleanup", { retentionDays: typeof retentionDays === "number" ? retentionDays : null });
+    },
+    runMediaCleanup: function(retentionDays) {
+      return call("runMediaCleanup", { retentionDays: typeof retentionDays === "number" ? retentionDays : null });
     },
     storage: {
       get: function() { return call("storage.get"); },
@@ -412,6 +428,38 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
               ? p.appKeys.filter((k): k is string => typeof k === "string")
               : [];
             reply(true, await api.setPluginMediaTrackedApps(appKeys));
+            break;
+          }
+          case "getMediaRetentionSettings":
+            reply(true, await api.getPluginMediaRetentionSettings());
+            break;
+          case "setMediaRetentionSettings": {
+            const enabled = Boolean(p.enabled);
+            const retentionDays = Number(p.retentionDays);
+            if (!Number.isFinite(retentionDays)) {
+              reply(false, "retentionDays 必须为数字");
+              return;
+            }
+            reply(
+              true,
+              await api.setPluginMediaRetentionSettings(enabled, Math.floor(retentionDays))
+            );
+            break;
+          }
+          case "previewMediaCleanup": {
+            const retentionDays =
+              typeof p.retentionDays === "number" && Number.isFinite(p.retentionDays)
+                ? Math.floor(p.retentionDays)
+                : null;
+            reply(true, await api.previewPluginMediaCleanup(retentionDays));
+            break;
+          }
+          case "runMediaCleanup": {
+            const retentionDays =
+              typeof p.retentionDays === "number" && Number.isFinite(p.retentionDays)
+                ? Math.floor(p.retentionDays)
+                : null;
+            reply(true, await api.runPluginMediaCleanup(retentionDays));
             break;
           }
           case "storage.get":
