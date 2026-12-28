@@ -1,11 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "./api";
+import { PluginFrame } from "./components/PluginFrame";
 import { Sidebar } from "./components/Sidebar";
 import { CategoriesPage } from "./pages/CategoriesPage";
 import { HomePage } from "./pages/HomePage";
+import { PluginsPage } from "./pages/PluginsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TimelinePage } from "./pages/TimelinePage";
-import type { AppSettings, DeleteRangePreset, NavPage, TrackingStatus } from "./types";
+import type {
+  AppSettings,
+  DeleteRangePreset,
+  NavPage,
+  PluginInfo,
+  TrackingStatus,
+} from "./types";
 
 interface ToastState {
   id: number;
@@ -17,6 +25,7 @@ export function App() {
   const [activePage, setActivePage] = useState<NavPage>("home");
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [status, setStatus] = useState<TrackingStatus | null>(null);
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     window.matchMedia("(prefers-color-scheme: dark)").matches
   );
@@ -56,14 +65,43 @@ export function App() {
     }
   }, []);
 
+  const reloadPlugins = useCallback(async () => {
+    try {
+      const list = await api.listPlugins();
+      setPlugins(list);
+    } catch (e) {
+      notify(`加载插件列表失败: ${String(e)}`, "error");
+    }
+  }, [notify]);
+
+  const enabledPlugins = useMemo(
+    () => plugins.filter((p) => p.enabled && !p.loadError),
+    [plugins]
+  );
+
+  // Redirect back to plugins page if active plugin gets disabled or removed
+  useEffect(() => {
+    if (!activePage.startsWith("plugin:")) return;
+    const activeId = activePage.slice("plugin:".length);
+    const exists = enabledPlugins.some((p) => p.id === activeId);
+    if (!exists) {
+      setActivePage("plugins");
+    }
+  }, [activePage, enabledPlugins]);
+
   useEffect(() => {
     let active = true;
     void (async () => {
       try {
-        const [s, st] = await Promise.all([api.getSettings(), api.getTrackingStatus()]);
+        const [s, st, p] = await Promise.all([
+          api.getSettings(),
+          api.getTrackingStatus(),
+          api.listPlugins().catch(() => [] as PluginInfo[]),
+        ]);
         if (!active) return;
         setSettings(s);
         setStatus(st);
+        setPlugins(p);
       } catch (e) {
         if (active) notify(`初始化配置失败: ${String(e)}`, "error");
       }
@@ -107,21 +145,40 @@ export function App() {
     setActivePage("settings");
   }, []);
 
+  const activePlugin = activePage.startsWith("plugin:")
+    ? enabledPlugins.find((p) => p.id === activePage.slice("plugin:".length)) ?? null
+    : null;
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <Sidebar
         activePage={activePage}
         onSelectPage={setActivePage}
+        enabledPlugins={enabledPlugins}
         status={status}
         onTogglePause={() => void handleTogglePause()}
       />
 
-      <main className="flex-1 overflow-y-auto px-6 py-6">
+      <main
+        className={
+          activePlugin
+            ? "flex flex-1 flex-col overflow-hidden"
+            : "flex-1 overflow-y-auto px-6 py-6"
+        }
+      >
         {activePage === "home" && <HomePage isDark={isDark} onNotify={notify} />}
         {activePage === "timeline" && (
           <TimelinePage onJumpToDelete={handleJumpToDelete} onNotify={notify} />
         )}
         {activePage === "categories" && <CategoriesPage onNotify={notify} />}
+        {activePage === "plugins" && (
+          <PluginsPage
+            plugins={plugins}
+            onReloadPlugins={reloadPlugins}
+            onOpenPlugin={(id) => setActivePage(`plugin:${id}`)}
+            onNotify={notify}
+          />
+        )}
         {activePage === "settings" && (
           <SettingsPage
             settings={settings}
@@ -130,6 +187,14 @@ export function App() {
             onStatusChange={setStatus}
             deletePreset={deletePreset}
             onClearDeletePreset={() => setDeletePreset(null)}
+            onNotify={notify}
+          />
+        )}
+        {activePlugin && (
+          <PluginFrame
+            plugin={activePlugin}
+            isDark={isDark}
+            onBackToPlugins={() => setActivePage("plugins")}
             onNotify={notify}
           />
         )}

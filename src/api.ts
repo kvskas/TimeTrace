@@ -4,6 +4,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AppInfo,
   AppSettings,
+  BuiltinPluginTemplate,
   Category,
   ConflictMode,
   DeleteRangePreview,
@@ -14,6 +15,9 @@ import type {
   MigrateMode,
   PatinaImportPreview,
   PatinaImportResult,
+  PluginBundle,
+  PluginInfo,
+  PluginSegment,
   ReassignResult,
   TargetDirCheck,
   TimelineSegment,
@@ -266,6 +270,43 @@ export const api = {
       importCategories,
       skipOverlapping,
     }),
+
+  // Plugins
+  listPlugins: () => invoke<PluginInfo[]>("list_plugins"),
+
+  listBuiltinPluginTemplates: () =>
+    invoke<BuiltinPluginTemplate[]>("list_builtin_plugin_templates"),
+
+  installBuiltinPluginTemplate: (templateId: string, overwrite: boolean) =>
+    invoke<PluginInfo>("install_builtin_plugin_template", {
+      templateId,
+      overwrite,
+    }),
+
+  setPluginEnabled: (pluginId: string, enabled: boolean) =>
+    invoke<string[]>("set_plugin_enabled", { pluginId, enabled }),
+
+  loadPluginBundle: (pluginId: string) =>
+    invoke<PluginBundle>("load_plugin_bundle", { pluginId }),
+
+  getPluginStorage: (pluginId: string) =>
+    invoke<unknown>("get_plugin_storage", { pluginId }),
+
+  setPluginStorage: (pluginId: string, data: unknown) =>
+    invoke<void>("set_plugin_storage", { pluginId, data }),
+
+  queryPluginSegments: (params: {
+    startTs?: number | null;
+    endTs?: number | null;
+    appIds?: number[] | null;
+  }) =>
+    invoke<PluginSegment[]>("query_plugin_segments", {
+      startTs: params.startTs ?? null,
+      endTs: params.endTs ?? null,
+      appIds: params.appIds && params.appIds.length > 0 ? params.appIds : null,
+    }),
+
+  openPluginsDir: () => invoke<void>("open_plugins_dir"),
 
   quitApp: () => invoke<void>("quit_app"),
 };

@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>游戏时间统计</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="page">
+    <!-- Top Header -->
+    <header class="top-bar">
+      <div class="title-group">
+        <div class="title-row">
+          <h1 class="page-title">游戏时间统计</h1>
+          <span class="badge-pill" id="range-badge">全部历史</span>
+        </div>
+        <p class="page-subtitle" id="pool-summary">正在读取本地游戏数据…</p>
+      </div>
+      <div class="controls-row">
+        <div class="segmented" id="range-pills" role="tablist" aria-label="时间范围">
+          <button type="button" data-range="all" class="seg-btn active">全部历史</button>
+          <button type="button" data-range="year" class="seg-btn">今年</button>
+          <button type="button" data-range="month" class="seg-btn">本月</button>
+          <button type="button" data-range="week" class="seg-btn">本周</button>
+          <button type="button" data-range="day" class="seg-btn">今日</button>
+          <button type="button" data-range="custom" class="seg-btn">自定义</button>
+        </div>
+        <div class="custom-dates hidden" id="custom-dates">
+          <input type="date" id="custom-start" class="date-input" />
+          <span class="date-sep">~</span>
+          <input type="date" id="custom-end" class="date-input" />
+        </div>
+        <button type="button" id="btn-refresh" class="btn btn-secondary" title="刷新统计">
+          刷新
+        </button>
+        <button type="button" id="btn-settings" class="btn btn-primary">
+          游戏池与设置
+        </button>
+      </div>
+    </header>
+
+    <!-- Active filter banner -->
+    <div class="filter-banner hidden" id="filter-banner">
+      <span id="filter-banner-text"></span>
+      <button type="button" id="btn-clear-filter" class="btn-link">清除筛选</button>
+    </div>
+
+    <!-- Empty state -->
+    <section class="empty-card hidden" id="empty-state">
+      <div class="empty-icon">🎮</div>
+      <h2 class="empty-title" id="empty-title">还没有可统计的游戏记录</h2>
+      <p class="empty-desc" id="empty-desc">
+        点击「游戏池与设置」，勾选你的游戏分类或手动添加游戏应用即可开始统计。
+      </p>
+      <button type="button" id="btn-empty-settings" class="btn btn-primary">
+        配置游戏池
+      </button>
+    </section>
+
+    <!-- Main Dashboard -->
+    <div id="dashboard" class="dashboard hidden">
+      <!-- KPI Row -->
+      <section class="kpi-grid">
+        <div class="card kpi-card">
+          <div class="kpi-label">总游戏时长</div>
+          <div class="kpi-value" id="kpi-total-time">0 秒</div>
+          <div class="kpi-sub" id="kpi-total-sub">占同期总时长 0%</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">玩过游戏</div>
+          <div class="kpi-value" id="kpi-game-count">0 款</div>
+          <div class="kpi-sub" id="kpi-session-sub">共 0 次游玩会话</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">最长连续游玩</div>
+          <div class="kpi-value" id="kpi-streak">0 天</div>
+          <div class="kpi-sub" id="kpi-active-days-sub">累计活跃 0 天</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">单次最长爆肝</div>
+          <div class="kpi-value" id="kpi-longest-session">0 秒</div>
+          <div class="kpi-sub" id="kpi-longest-sub">暂无记录</div>
+        </div>
+      </section>
+
+      <!-- Pie + Leaderboard -->
+      <section class="main-grid">
+        <div class="card chart-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">游玩时长占比</h2>
+              <p class="card-hint">点击扇区可筛选右侧排行与 24 小时分布</p>
+            </div>
+            <div class="segmented segmented-sm" id="pie-mode-toggle">
+              <button type="button" data-mode="game" class="seg-btn active">按游戏</button>
+              <button type="button" data-mode="tag" class="seg-btn">按标签</button>
+            </div>
+          </div>
+          <div id="pie-chart" class="chart-box chart-pie"></div>
+        </div>
+
+        <div class="card list-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">游戏时长排行榜</h2>
+              <p class="card-hint" id="rank-hint">点击任意游戏查看详情与历史会话</p>
+            </div>
+            <span class="muted-count" id="rank-count">0 款</span>
+          </div>
+          <div id="leaderboard" class="leaderboard"></div>
+        </div>
+      </section>
+
+      <!-- 24-Hour Activity Chart -->
+      <section class="card chart-card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">24 小时游玩时段分布</h2>
+            <p class="card-hint" id="hour-hint">统计 00:00–23:59 各时段的实际游戏时长</p>
+          </div>
+          <span class="chronotype-badge" id="chronotype-badge">暂无作息特征</span>
+        </div>
+        <div id="hour-chart" class="chart-box chart-hour"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Single Game Detail Drawer -->
+  <div class="backdrop hidden" id="drawer-backdrop"></div>
+  <aside class="drawer hidden" id="game-drawer" aria-label="游戏详情">
+    <div class="drawer-head">
+      <div class="drawer-title-wrap">
+        <div id="drawer-icon" class="app-icon app-icon-lg"></div>
+        <div>
+          <h2 id="drawer-name" class="drawer-name">游戏名称</h2>
+          <div class="drawer-meta">
+            <span id="drawer-cat-badge" class="cat-badge">分类</span>
+            <span id="drawer-exe" class="drawer-exe"></span>
+          </div>
+        </div>
+      </div>
+      <button type="button" id="btn-close-drawer" class="icon-btn" aria-label="关闭">✕</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="drawer-section">
+        <div class="section-label">本地标签</div>
+        <div id="drawer-tags" class="tag-picker"></div>
+        <div class="inline-add-row">
+          <input type="text" id="drawer-new-tag" class="text-input" placeholder="新增标签并打上…" maxlength="20" />
+          <button type="button" id="btn-drawer-add-tag" class="btn btn-secondary btn-sm">添加</button>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-label">统计摘要（当前时间范围）</div>
+        <div class="stat-grid-6" id="drawer-stats"></div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-label">近期游玩会话（最多展示 30 次）</div>
+        <div class="table-wrap">
+          <table class="session-table">
+            <thead>
+              <tr>
+                <th>日期</th>
+                <th>时段</th>
+                <th>实际时长</th>
+                <th>片段</th>
+              </tr>
+            </thead>
+            <tbody id="drawer-sessions"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Game Pool & Settings Modal -->
+  <div class="backdrop hidden" id="modal-backdrop"></div>
+  <div class="modal hidden" id="settings-modal" role="dialog" aria-modal="true" aria-label="游戏池与设置">
+    <div class="modal-head">
+      <h2 class="modal-title">游戏池与设置</h2>
+      <button type="button" id="btn-close-modal" class="icon-btn" aria-label="关闭">✕</button>
+    </div>
+
+    <div class="modal-tabs">
+      <button type="button" data-tab="pool" class="tab-btn active">游戏池</button>
+      <button type="button" data-tab="rules" class="tab-btn">标签与会话规则</button>
+    </div>
+
+    <div class="modal-body">
+      <!-- Tab 1: Pool -->
+      <div id="tab-pool">
+        <div class="modal-section">
+          <div class="section-label">1. 自动计入以下主程序分类</div>
+          <p class="section-desc">修改仅保存在本插件内，不会改变 TimeTrace 原有的应用分类。</p>
+          <div id="category-checks" class="cat-check-grid"></div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-head-row">
+            <div>
+              <div class="section-label">2. 按单个应用手动追加或排除</div>
+              <p class="section-desc">用于补充未在游戏分类中的游戏，或排除分类里的非游戏工具（如播放器/启动器）。</p>
+            </div>
+            <input type="search" id="app-search" class="text-input search-input" placeholder="搜索应用名 / 进程…" />
+          </div>
+          <div id="app-pool-list" class="app-pool-list"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Tags & Session Rules -->
+      <div id="tab-rules" class="hidden">
+        <div class="modal-section">
+          <div class="section-label">会话合并阈值</div>
+          <p class="section-desc">
+            同一款游戏相邻记录间隔不超过该阈值时，自动合并为一次游玩会话。累计时长仍严格只计算实际游戏秒数，不含中途切出的空白时间。
+          </p>
+          <div class="gap-row">
+            <input type="range" id="merge-gap-range" min="0" max="60" step="1" value="10" />
+            <input type="number" id="merge-gap-number" class="text-input number-input" min="0" max="60" value="10" />
+            <span class="gap-unit">分钟</span>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-label">自定义本地标签库</div>
+          <p class="section-desc">创建好标签后，在游戏详情抽屉中为游戏打标签，即可在饼图中切换「按标签」查看分布。</p>
+          <div class="inline-add-row">
+            <input type="text" id="new-tag-input" class="text-input" placeholder="输入新标签名，例如：肉鸽、开放世界…" maxlength="20" />
+            <button type="button" id="btn-add-tag" class="btn btn-secondary">新增标签</button>
+          </div>
+          <div id="tag-library-list" class="tag-lib-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-foot">
+      <span class="modal-foot-hint" id="modal-foot-hint">设置自动保存在本地 plugin_data 中</span>
+      <div class="modal-foot-actions">
+        <button type="button" id="btn-cancel-modal" class="btn btn-secondary">取消</button>
+        <button type="button" id="btn-save-modal" class="btn btn-primary">保存并刷新</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="./main.js"></script>
+</body>
+</html>

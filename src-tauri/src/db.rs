@@ -2,13 +2,13 @@ use crate::bootstrap;
 use crate::models::{
     AppInfo, AppSettings, AppStat, Category, CategoryStat, ConflictMode, DeleteRangePreview,
     HomeStats, ManualSegmentPreview, ManualSegmentResult, MigrateMode, PatinaImportPreview,
-    PatinaImportResult, ReassignResult, TargetDirCheck, TimelineSegment,
+    PatinaImportResult, PluginSegment, ReassignResult, TargetDirCheck, TimelineSegment,
 };
 use crate::patina_import;
 use chrono::{Local, TimeZone, Utc};
 use parking_lot::Mutex;
 use rusqlite::{backup::Backup, params, Connection, OptionalExtension, Transaction};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -245,6 +245,34 @@ impl Database {
             autostart: autostart_actual,
             data_dir,
         })
+    }
+
+    pub fn get_enabled_plugins(&self) -> Result<HashSet<String>, String> {
+        let raw = self.get_setting("enabled_plugins")?;
+        let Some(json) = raw else {
+            return Ok(HashSet::new());
+        };
+        let list: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+        Ok(list.into_iter().collect())
+    }
+
+    pub fn set_plugin_enabled(
+        &self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<Vec<String>, String> {
+        let mut set = self.get_enabled_plugins()?;
+        if enabled {
+            set.insert(plugin_id.to_string());
+        } else {
+            set.remove(plugin_id);
+        }
+        let mut sorted: Vec<String> = set.into_iter().collect();
+        sorted.sort();
+        let json = serde_json::to_string(&sorted)
+            .map_err(|e| format!("Serialize enabled_plugins failed: {}", e))?;
+        self.set_setting("enabled_plugins", &json)?;
+        Ok(sorted)
     }
 
     // ==================== Categories ====================
@@ -925,6 +953,77 @@ impl Database {
             if seg.duration_seconds > 0 {
                 list.push(seg);
             }
+        }
+        Ok(list)
+    }
+
+    /// Lightweight segment query for plugins (excludes iconBase64 and ignored apps).
+    pub fn query_segments_lightweight(
+        &self,
+        start_ts: Option<i64>,
+        end_ts: Option<i64>,
+        app_ids: Option<&[i64]>,
+    ) -> Result<Vec<PluginSegment>, String> {
+        if let (Some(s), Some(e)) = (start_ts, end_ts) {
+            if e <= s {
+                return Ok(Vec::new());
+            }
+        }
+
+        let app_filter: Option<HashSet<i64>> = match app_ids {
+            Some(ids) if ids.is_empty() => return Ok(Vec::new()),
+            Some(ids) => Some(ids.iter().copied().collect()),
+            None => None,
+        };
+
+        let inner = self.inner.lock();
+        let mut stmt = inner
+            .conn
+            .prepare(
+                "SELECT s.id, s.app_id, s.start_ts, s.end_ts, s.is_manual
+                 FROM usage_segments s
+                 JOIN apps a ON a.id = s.app_id
+                 WHERE a.is_ignored = 0
+                   AND (?1 IS NULL OR s.end_ts > ?1)
+                   AND (?2 IS NULL OR s.start_ts < ?2)
+                 ORDER BY s.start_ts ASC, s.id ASC",
+            )
+            .map_err(|e| format!("Prepare query_segments_lightweight failed: {}", e))?;
+
+        let rows = stmt
+            .query_map(params![start_ts, end_ts], |row| {
+                let id: i64 = row.get(0)?;
+                let app_id: i64 = row.get(1)?;
+                let raw_start: i64 = row.get(2)?;
+                let raw_end: i64 = row.get(3)?;
+                let is_manual = row.get::<_, i64>(4)? != 0;
+                Ok((id, app_id, raw_start, raw_end, is_manual))
+            })
+            .map_err(|e| format!("Query lightweight segments failed: {}", e))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            let (id, app_id, raw_start, raw_end, is_manual) =
+                r.map_err(|e| format!("Read lightweight segment row failed: {}", e))?;
+            if let Some(ref allowed) = app_filter {
+                if !allowed.contains(&app_id) {
+                    continue;
+                }
+            }
+            let clipped_start = start_ts.map_or(raw_start, |s| raw_start.max(s));
+            let clipped_end = end_ts.map_or(raw_end, |e| raw_end.min(e));
+            let duration_seconds = clipped_end - clipped_start;
+            if duration_seconds <= 0 {
+                continue;
+            }
+            list.push(PluginSegment {
+                id,
+                app_id,
+                start_ts: clipped_start,
+                end_ts: clipped_end,
+                duration_seconds,
+                is_manual,
+            });
         }
         Ok(list)
     }

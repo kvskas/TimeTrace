@@ -1,10 +1,12 @@
 use crate::autostart;
 use crate::db::Database;
 use crate::models::{
-    AppInfo, AppSettings, Category, ConflictMode, DeleteRangePreview, ExeInspectResult, HomeStats,
-    ManualSegmentPreview, ManualSegmentResult, MigrateMode, PatinaImportPreview, PatinaImportResult,
+    AppInfo, AppSettings, BuiltinPluginTemplate, Category, ConflictMode, DeleteRangePreview,
+    ExeInspectResult, HomeStats, ManualSegmentPreview, ManualSegmentResult, MigrateMode,
+    PatinaImportPreview, PatinaImportResult, PluginBundle, PluginInfo, PluginSegment,
     ReassignResult, TargetDirCheck, TimelineSegment, TrackingStatus,
 };
+use crate::plugins;
 use crate::tracker::{win32_app, TrackerController};
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -469,6 +471,93 @@ pub fn execute_patina_import(
         import_categories,
         skip_overlapping,
     )
+}
+
+// ==================== Plugins ====================
+
+#[tauri::command]
+pub fn list_plugins(state: State<'_, AppState>) -> Result<Vec<PluginInfo>, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::list_plugins(&state.db.data_dir(), &enabled)
+}
+
+#[tauri::command]
+pub fn list_builtin_plugin_templates(state: State<'_, AppState>) -> Vec<BuiltinPluginTemplate> {
+    plugins::list_builtin_templates(&state.db.data_dir())
+}
+
+#[tauri::command]
+pub fn install_builtin_plugin_template(
+    state: State<'_, AppState>,
+    template_id: String,
+    overwrite: bool,
+) -> Result<PluginInfo, String> {
+    let info = plugins::install_builtin_template(&state.db.data_dir(), &template_id, overwrite)?;
+    let _ = state.db.set_plugin_enabled(&info.id, true)?;
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn set_plugin_enabled(
+    state: State<'_, AppState>,
+    plugin_id: String,
+    enabled: bool,
+) -> Result<Vec<String>, String> {
+    plugins::validate_plugin_id(&plugin_id)?;
+    state.db.set_plugin_enabled(&plugin_id, enabled)
+}
+
+#[tauri::command]
+pub fn load_plugin_bundle(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> Result<PluginBundle, String> {
+    plugins::load_plugin_bundle(&state.db.data_dir(), &plugin_id)
+}
+
+#[tauri::command]
+pub fn get_plugin_storage(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> Result<serde_json::Value, String> {
+    plugins::get_plugin_storage(&state.db.data_dir(), &plugin_id)
+}
+
+#[tauri::command]
+pub fn set_plugin_storage(
+    state: State<'_, AppState>,
+    plugin_id: String,
+    data: serde_json::Value,
+) -> Result<(), String> {
+    plugins::set_plugin_storage(&state.db.data_dir(), &plugin_id, &data)
+}
+
+#[tauri::command]
+pub fn query_plugin_segments(
+    state: State<'_, AppState>,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+    app_ids: Option<Vec<i64>>,
+) -> Result<Vec<PluginSegment>, String> {
+    state.tracker.flush_now();
+    state
+        .db
+        .query_segments_lightweight(start_ts, end_ts, app_ids.as_deref())
+}
+
+#[tauri::command]
+pub fn open_plugins_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = plugins::plugins_dir(&state.db.data_dir());
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("无法创建 plugins 目录: {}", e))?;
+    #[cfg(windows)]
+    {
+        Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("无法打开 plugins 目录: {}", e))?;
+    }
+    Ok(())
 }
 
 // ==================== App Lifecycle ====================

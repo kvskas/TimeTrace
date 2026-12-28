@@ -539,3 +539,166 @@ fn test_manual_segment_fill_gaps_overwrite_edit_delete_and_csv() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_query_segments_lightweight_filtering_and_clipping() {
+    let dir = temp_db_dir("plugin_segs");
+    let db = Database::open(dir.clone()).unwrap();
+
+    let (game_a, _) = db
+        .upsert_app("eldenring.exe", "eldenring.exe", "Elden Ring", None, None, 1000)
+        .unwrap();
+    let (game_b, _) = db
+        .upsert_app("hades.exe", "hades.exe", "Hades", None, None, 1000)
+        .unwrap();
+    let (ignored_app, _) = db
+        .upsert_app("helper.exe", "helper.exe", "Helper", None, None, 1000)
+        .unwrap();
+    db.set_app_ignored(ignored_app, true).unwrap();
+
+    db.insert_segment(game_a, 1000, 3000).unwrap();
+    db.insert_segment(game_b, 2000, 4000).unwrap();
+    db.insert_segment(ignored_app, 1500, 2500).unwrap();
+    db.add_manual_segment(game_a, 5000, 6000, Some("manual"), ConflictMode::FillGaps)
+        .unwrap();
+
+    // Unfiltered excludes ignored_app
+    let all = db.query_segments_lightweight(None, None, None).unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|s| s.app_id != ignored_app));
+    assert!(all.iter().any(|s| s.is_manual && s.duration_seconds == 1000));
+
+    // Empty app_ids returns empty
+    let empty = db
+        .query_segments_lightweight(None, None, Some(&[]))
+        .unwrap();
+    assert!(empty.is_empty());
+
+    // Time clipping + app_ids filter
+    let clipped = db
+        .query_segments_lightweight(Some(1500), Some(5500), Some(&[game_a]))
+        .unwrap();
+    assert_eq!(clipped.len(), 2);
+    assert_eq!((clipped[0].start_ts, clipped[0].end_ts), (1500, 3000));
+    assert_eq!(clipped[0].duration_seconds, 1500);
+    assert_eq!((clipped[1].start_ts, clipped[1].end_ts), (5000, 5500));
+    assert_eq!(clipped[1].duration_seconds, 500);
+    assert!(clipped[1].is_manual);
+
+    // Inverted range returns empty
+    let inverted = db
+        .query_segments_lightweight(Some(5000), Some(2000), None)
+        .unwrap();
+    assert!(inverted.is_empty());
+
+    // Enabled plugin persistence roundtrip
+    assert!(db.get_enabled_plugins().unwrap().is_empty());
+    let enabled = db.set_plugin_enabled("game-stats", true).unwrap();
+    assert_eq!(enabled, vec!["game-stats".to_string()]);
+    assert!(db.get_enabled_plugins().unwrap().contains("game-stats"));
+    let disabled = db.set_plugin_enabled("game-stats", false).unwrap();
+    assert!(disabled.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_plugin_template_bundle_storage_and_security() {
+    use timetrace_lib::plugins;
+
+    let dir = temp_db_dir("plugin_host");
+    fs::create_dir_all(&dir).unwrap();
+
+    // Initially no templates installed and no plugins
+    let tpls = plugins::list_builtin_templates(&dir);
+    assert_eq!(tpls.len(), 1);
+    assert_eq!(tpls[0].id, "game-stats");
+    assert!(!tpls[0].installed);
+    let enabled = std::collections::HashSet::new();
+    assert!(plugins::list_plugins(&dir, &enabled).unwrap().is_empty());
+
+    // Install builtin template
+    let info = plugins::install_builtin_template(&dir, "game-stats", false).unwrap();
+    assert_eq!(info.id, "game-stats");
+    assert!(!info.has_network_permission);
+    assert!(info.libs.contains(&"echarts".to_string()));
+    assert!(plugins::list_builtin_templates(&dir)[0].installed);
+
+    // Refuse silent overwrite when overwrite = false
+    assert!(plugins::install_builtin_template(&dir, "game-stats", false).is_err());
+
+    // Modify file and ensure overwrite = true restores template
+    let custom_marker = dir.join("plugins").join("game-stats").join("style.css");
+    fs::write(&custom_marker, "/* user edit */").unwrap();
+    assert!(plugins::install_builtin_template(&dir, "game-stats", true).is_ok());
+    let restored_css = fs::read_to_string(&custom_marker).unwrap();
+    assert!(!restored_css.contains("user edit"));
+
+    // Bundle inlines style.css and main.js
+    let bundle = plugins::load_plugin_bundle(&dir, "game-stats").unwrap();
+    assert!(bundle.html.contains("<style>"));
+    assert!(bundle.html.contains("<script>"));
+    assert!(!bundle.html.contains("./style.css"));
+    assert!(!bundle.html.contains("./main.js"));
+    assert!(!bundle.has_network_permission);
+
+    // Network permission detection + malformed manifest surfacing
+    let net_dir = dir.join("plugins").join("net-demo");
+    fs::create_dir_all(&net_dir).unwrap();
+    fs::write(
+        net_dir.join("manifest.json"),
+        r#"{"id":"net-demo","name":"Net Demo","permissions":["network"]}"#,
+    )
+    .unwrap();
+    fs::write(net_dir.join("index.html"), "<html><head></head><body>hi</body></html>").unwrap();
+
+    let bad_dir = dir.join("plugins").join("broken-demo");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(bad_dir.join("manifest.json"), "{not json").unwrap();
+
+    let mut enabled_set = std::collections::HashSet::new();
+    enabled_set.insert("game-stats".to_string());
+    let list = plugins::list_plugins(&dir, &enabled_set).unwrap();
+    assert_eq!(list.len(), 3);
+    let net_info = list.iter().find(|p| p.id == "net-demo").unwrap();
+    assert!(net_info.has_network_permission);
+    assert!(net_info.load_error.is_none());
+    let bad_info = list.iter().find(|p| p.id == "broken-demo").unwrap();
+    assert!(bad_info.load_error.is_some());
+    assert!(!bad_info.enabled);
+
+    // Path traversal rejection in asset inlining
+    let secret = dir.join("secret.js");
+    fs::write(&secret, "alert('nope')").unwrap();
+    let trav_dir = dir.join("plugins").join("trav-demo");
+    fs::create_dir_all(&trav_dir).unwrap();
+    fs::write(
+        trav_dir.join("manifest.json"),
+        r#"{"id":"trav-demo","name":"Trav Demo"}"#,
+    )
+    .unwrap();
+    fs::write(
+        trav_dir.join("index.html"),
+        r#"<html><head></head><body><script src="../../secret.js"></script></body></html>"#,
+    )
+    .unwrap();
+    assert!(plugins::load_plugin_bundle(&dir, "trav-demo").is_err());
+
+    // Plugin storage roundtrip and invalid id rejection
+    assert_eq!(
+        plugins::get_plugin_storage(&dir, "game-stats").unwrap(),
+        serde_json::Value::Null
+    );
+    let sample = serde_json::json!({"mergeGapMinutes": 15, "tags": ["RPG"]});
+    plugins::set_plugin_storage(&dir, "game-stats", &sample).unwrap();
+    assert_eq!(
+        plugins::get_plugin_storage(&dir, "game-stats").unwrap(),
+        sample
+    );
+    assert!(plugins::validate_plugin_id("../evil").is_err());
+    assert!(plugins::validate_plugin_id("BadCase").is_err());
+    assert!(plugins::get_plugin_storage(&dir, "../evil").is_err());
+    assert!(plugins::set_plugin_storage(&dir, "BadCase", &sample).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

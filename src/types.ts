@@ -141,7 +141,13 @@ export interface TargetDirCheck {
 
 export type MigrateMode = "move" | "load_existing" | "overwrite";
 
-export type NavPage = "home" | "timeline" | "categories" | "settings";
+export type NavPage =
+  | "home"
+  | "timeline"
+  | "categories"
+  | "plugins"
+  | "settings"
+  | `plugin:${string}`;
 
 export interface DeleteRangePreset {
   startTs: number;
@@ -172,4 +178,46 @@ export interface PatinaImportResult {
   createdApps: number;
   createdCategories: number;
   importedDurationSeconds: number;
+}
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author: string;
+  icon: string;
+  entry: string;
+  permissions: string[];
+  libs: string[];
+  hasNetworkPermission: boolean;
+  enabled: boolean;
+  dirPath: string;
+  loadError: string | null;
+}
+
+export interface PluginBundle {
+  id: string;
+  html: string;
+  permissions: string[];
+  libs: string[];
+  hasNetworkPermission: boolean;
+}
+
+export interface BuiltinPluginTemplate {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  icon: string;
+  installed: boolean;
+}
+
+export interface PluginSegment {
+  id: number;
+  appId: number;
+  startTs: number;
+  endTs: number;
+  durationSeconds: number;
+  isManual: boolean;
 }

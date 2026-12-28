@@ -214,3 +214,53 @@ pub struct PatinaImportResult {
     pub created_categories: usize,
     pub imported_duration_seconds: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: String,
+    pub icon: String,
+    pub entry: String,
+    pub permissions: Vec<String>,
+    pub libs: Vec<String>,
+    pub has_network_permission: bool,
+    pub enabled: bool,
+    pub dir_path: String,
+    pub load_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginBundle {
+    pub id: String,
+    pub html: String,
+    pub permissions: Vec<String>,
+    pub libs: Vec<String>,
+    pub has_network_permission: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinPluginTemplate {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub icon: String,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSegment {
+    pub id: i64,
+    pub app_id: i64,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub duration_seconds: i64,
+    pub is_manual: bool,
+}

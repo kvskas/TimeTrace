@@ -1,10 +1,12 @@
-import { Clock, FolderKanban, LayoutDashboard, Pause, Play, Settings } from "lucide-react";
-import type { NavPage, TrackingStatus } from "../types";
+import { Clock, FolderKanban, LayoutDashboard, Pause, Play, Puzzle, Settings } from "lucide-react";
+import type { NavPage, PluginInfo, TrackingStatus } from "../types";
 import { formatClock } from "../utils/time";
+import { PluginIcon } from "./PluginIcon";
 
 interface SidebarProps {
   activePage: NavPage;
   onSelectPage: (page: NavPage) => void;
+  enabledPlugins: PluginInfo[];
   status: TrackingStatus | null;
   onTogglePause: () => void;
 }
@@ -13,10 +15,17 @@ const NAV_ITEMS: { id: NavPage; label: string; icon: typeof LayoutDashboard }[] 
   { id: "home", label: "首页概览", icon: LayoutDashboard },
   { id: "timeline", label: "时间轴", icon: Clock },
   { id: "categories", label: "应用分类", icon: FolderKanban },
+  { id: "plugins", label: "插件", icon: Puzzle },
   { id: "settings", label: "设置", icon: Settings },
 ];
 
-export function Sidebar({ activePage, onSelectPage, status, onTogglePause }: SidebarProps) {
+export function Sidebar({
+  activePage,
+  onSelectPage,
+  enabledPlugins,
+  status,
+  onTogglePause,
+}: SidebarProps) {
   const isPaused = status?.isPaused ?? false;
 
   return (
@@ -35,26 +44,57 @@ export function Sidebar({ activePage, onSelectPage, status, onTogglePause }: Sid
       </div>
 
       {/* Navigation */}
-      <nav className="flex-1 space-y-1 px-3 py-2">
-        {NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const active = activePage === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onSelectPage(item.id)}
-              className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
-                active
-                  ? "bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400"
-                  : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-              }`}
-            >
-              <Icon className="h-4.5 w-4.5 shrink-0" />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
+      <nav className="flex-1 overflow-y-auto px-3 py-2">
+        <div className="space-y-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activePage === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onSelectPage(item.id)}
+                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
+                  active
+                    ? "bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400"
+                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                }`}
+              >
+                <Icon className="h-4.5 w-4.5 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {enabledPlugins.length > 0 && (
+          <div className="mt-4 border-t border-slate-200 pt-3 dark:border-slate-800">
+            <div className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+              扩展插件
+            </div>
+            <div className="space-y-1">
+              {enabledPlugins.map((plugin) => {
+                const pageId: NavPage = `plugin:${plugin.id}`;
+                const active = activePage === pageId;
+                return (
+                  <button
+                    key={plugin.id}
+                    type="button"
+                    onClick={() => onSelectPage(pageId)}
+                    className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                      active
+                        ? "bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400"
+                        : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                    }`}
+                  >
+                    <PluginIcon name={plugin.icon} className="h-4 w-4 shrink-0" />
+                    <span className="truncate">{plugin.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </nav>
 
       {/* Live Tracking Status Card */}

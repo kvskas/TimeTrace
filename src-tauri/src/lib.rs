@@ -4,6 +4,7 @@ mod commands;
 pub mod db;
 pub mod models;
 pub mod patina_import;
+pub mod plugins;
 pub mod tracker;
 
 use commands::AppState;
@@ -182,6 +183,15 @@ pub fn run() {
             commands::export_csv,
             commands::preview_patina_import,
             commands::execute_patina_import,
+            commands::list_plugins,
+            commands::list_builtin_plugin_templates,
+            commands::install_builtin_plugin_template,
+            commands::set_plugin_enabled,
+            commands::load_plugin_bundle,
+            commands::get_plugin_storage,
+            commands::set_plugin_storage,
+            commands::query_plugin_segments,
+            commands::open_plugins_dir,
             commands::quit_app,
         ])
         .build(tauri::generate_context!())
