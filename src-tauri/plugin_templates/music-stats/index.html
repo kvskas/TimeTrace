@@ -112,55 +112,6 @@
         </div>
       </section>
 
-      <!-- Pie + Leaderboard -->
-      <section class="main-grid">
-        <div class="card chart-card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">播放时长占比</h2>
-              <p class="card-hint">点击扇区可筛选右侧排行与时段分布</p>
-            </div>
-            <div class="segmented segmented-sm" id="pie-mode-toggle">
-              <button type="button" data-mode="app" class="seg-btn active">按应用</button>
-              <button type="button" data-mode="tag" class="seg-btn">按标签</button>
-            </div>
-          </div>
-          <div id="pie-chart" class="chart-box chart-pie"></div>
-        </div>
-
-        <div class="card list-card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title" id="rank-title">播放器时长排行榜</h2>
-              <p class="card-hint">点击任意应用查看本地标签与历史会话</p>
-            </div>
-            <span class="muted-count" id="rank-count">0 个</span>
-          </div>
-          <div id="leaderboard" class="leaderboard"></div>
-        </div>
-      </section>
-
-      <!-- Album Wall / Tracks / Artists / Recent Plays -->
-      <section class="card media-section">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">曲目与专辑记录</h2>
-            <p class="card-hint" id="media-hint">来自音乐池应用的 SMTC 本地记录（播放满 10 秒归档）</p>
-          </div>
-          <div class="segmented segmented-sm" id="media-tab-toggle">
-            <button type="button" data-mtab="albums" class="seg-btn active">专辑封面墙</button>
-            <button type="button" data-mtab="tracks" class="seg-btn">热门歌曲</button>
-            <button type="button" data-mtab="artists" class="seg-btn">常听歌手</button>
-            <button type="button" data-mtab="recent" class="seg-btn">近期记录</button>
-          </div>
-        </div>
-        <div id="album-filter-bar" class="album-filter-bar hidden">
-          <span id="album-filter-text"></span>
-          <button type="button" id="btn-clear-album-filter" class="btn-link">显示全部专辑</button>
-        </div>
-        <div id="media-content" class="media-content"></div>
-      </section>
-
       <!-- Accompanying Foreground Activity Analysis -->
       <section class="card chart-card">
         <div class="card-head">
@@ -205,6 +156,54 @@
           </div>
           <div id="trend-chart" class="chart-box chart-hour"></div>
         </div>
+      </section>
+
+      <!-- Pie Chart -->
+      <section class="card chart-card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">播放时长占比</h2>
+            <p class="card-hint">点击扇区可筛选下方排行与时段分布</p>
+          </div>
+          <div class="segmented segmented-sm" id="pie-mode-toggle">
+            <button type="button" data-mode="app" class="seg-btn active">按应用</button>
+            <button type="button" data-mode="tag" class="seg-btn">按标签</button>
+          </div>
+        </div>
+        <div id="pie-chart" class="chart-box chart-pie"></div>
+      </section>
+
+      <!-- Player Leaderboard -->
+      <section class="card list-card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title" id="rank-title">播放器时长排行榜</h2>
+            <p class="card-hint">点击任意应用查看本地标签与历史会话</p>
+          </div>
+          <span class="muted-count" id="rank-count">0 个</span>
+        </div>
+        <div id="leaderboard" class="leaderboard"></div>
+      </section>
+
+      <!-- Album Wall / Tracks / Artists / Recent Plays -->
+      <section class="card media-section">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">曲目与专辑记录</h2>
+            <p class="card-hint" id="media-hint">来自音乐池应用的 SMTC 本地记录（播放满 10 秒归档）</p>
+          </div>
+          <div class="segmented segmented-sm" id="media-tab-toggle">
+            <button type="button" data-mtab="albums" class="seg-btn active">专辑封面墙</button>
+            <button type="button" data-mtab="tracks" class="seg-btn">热门歌曲</button>
+            <button type="button" data-mtab="artists" class="seg-btn">常听歌手</button>
+            <button type="button" data-mtab="recent" class="seg-btn">近期记录</button>
+          </div>
+        </div>
+        <div id="album-filter-bar" class="album-filter-bar hidden">
+          <span id="album-filter-text"></span>
+          <button type="button" id="btn-clear-album-filter" class="btn-link">显示全部专辑</button>
+        </div>
+        <div id="media-content" class="media-content"></div>
       </section>
     </div>
   </div>
