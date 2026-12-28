@@ -27,6 +27,8 @@ const PERMISSION_LABELS: Record<string, string> = {
   "apps:read": "读取应用",
   "stats:read": "读取统计",
   "segments:read": "读取片段",
+  "audio:read": "读取音频记录",
+  "media:read": "读取媒体曲目与封面",
   storage: "本地存储",
   network: "联网权限 (HTTPS)",
 };
@@ -423,6 +425,8 @@ export function PluginsPage({
                 <li><code>TimeTrace.getApps(includeIgnored?)</code> — 需 <code>apps:read</code></li>
                 <li><code>TimeTrace.getStats(startTs, endTs)</code> — 需 <code>stats:read</code></li>
                 <li><code>TimeTrace.querySegments({`{ startTs, endTs, appIds }`})</code> — 需 <code>segments:read</code></li>
+                <li><code>TimeTrace.queryAudioSegments({`{ startTs, endTs, appIds }`})</code> — 需 <code>audio:read</code>（启用后宿主按需开启 WASAPI 多设备音频采集）</li>
+                <li><code>TimeTrace.getNowPlaying()</code> / <code>queryMediaPlays(...)</code> / <code>getMediaCovers(hashes)</code> / <code>getMediaTrackedApps()</code> / <code>setMediaTrackedApps(appKeys)</code> — 需 <code>media:read</code>（仅读取白名单应用 SMTC 曲目与封面）</li>
                 <li><code>TimeTrace.storage.get()</code> / <code>set(data)</code> — 需 <code>storage</code>（独立保存至 plugin_data/）</li>
                 <li>声明 <code>"network"</code> 权限后，沙箱 CSP 额外放行 HTTPS 请求与外链图片/字体。</li>
                 <li>声明 <code>"libs": ["echarts"]</code> 可直接使用宿主注入的本地 <code>window.echarts</code>。</li>

@@ -2,7 +2,8 @@ use crate::bootstrap;
 use crate::models::{
     AppInfo, AppSettings, AppStat, Category, CategoryStat, ConflictMode, DeleteRangePreview,
     HomeStats, ManualSegmentPreview, ManualSegmentResult, MigrateMode, PatinaImportPreview,
-    PatinaImportResult, PluginSegment, ReassignResult, TargetDirCheck, TimelineSegment,
+    PatinaImportResult, PluginAudioSegment, PluginMediaPlay, PluginSegment, ReassignResult,
+    TargetDirCheck, TimelineSegment,
 };
 use crate::patina_import;
 use chrono::{Local, TimeZone, Utc};
@@ -194,6 +195,288 @@ impl Database {
         Ok(())
     }
 
+    pub fn find_app_by_key(&self, app_key: &str) -> Result<Option<(i64, String, bool)>, String> {
+        let normalized = app_key.trim().to_lowercase();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .query_row(
+                "SELECT id, display_name, custom_alias, is_ignored FROM apps WHERE LOWER(app_key) = ?1 LIMIT 1",
+                params![normalized],
+                |row| {
+                    let id: i64 = row.get(0)?;
+                    let display_name: String = row.get(1)?;
+                    let custom_alias: Option<String> = row.get(2)?;
+                    let is_ignored = row.get::<_, i64>(3)? != 0;
+                    let effective = custom_alias
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&display_name)
+                        .to_string();
+                    Ok((id, effective, is_ignored))
+                },
+            )
+            .optional()
+            .map_err(|e| format!("Find app by key failed: {}", e))
+    }
+
+    // ==================== Audio Segments ====================
+
+    pub fn insert_audio_segment(
+        &self,
+        app_id: i64,
+        start_ts: i64,
+        end_ts: i64,
+    ) -> Result<i64, String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute(
+                "INSERT INTO audio_segments (app_id, start_ts, end_ts) VALUES (?1, ?2, ?3)",
+                params![app_id, start_ts, end_ts.max(start_ts)],
+            )
+            .map_err(|e| format!("Insert audio segment failed: {}", e))?;
+        Ok(inner.conn.last_insert_rowid())
+    }
+
+    pub fn update_audio_segment_end(&self, segment_id: i64, end_ts: i64) -> Result<(), String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute(
+                "UPDATE audio_segments SET end_ts = MAX(start_ts, ?1) WHERE id = ?2",
+                params![end_ts, segment_id],
+            )
+            .map_err(|e| format!("Update audio segment failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn delete_audio_segment(&self, segment_id: i64) -> Result<(), String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute("DELETE FROM audio_segments WHERE id = ?1", params![segment_id])
+            .map_err(|e| format!("Delete audio segment failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn query_audio_segments_lightweight(
+        &self,
+        start_ts: Option<i64>,
+        end_ts: Option<i64>,
+        app_ids: Option<&[i64]>,
+    ) -> Result<Vec<PluginAudioSegment>, String> {
+        if let (Some(s), Some(e)) = (start_ts, end_ts) {
+            if e <= s {
+                return Ok(Vec::new());
+            }
+        }
+
+        let app_filter: Option<HashSet<i64>> = match app_ids {
+            Some(ids) if ids.is_empty() => return Ok(Vec::new()),
+            Some(ids) => Some(ids.iter().copied().collect()),
+            None => None,
+        };
+
+        let inner = self.inner.lock();
+        let mut stmt = inner
+            .conn
+            .prepare(
+                "SELECT s.id, s.app_id, s.start_ts, s.end_ts
+                 FROM audio_segments s
+                 JOIN apps a ON a.id = s.app_id
+                 WHERE a.is_ignored = 0
+                   AND (?1 IS NULL OR s.end_ts > ?1)
+                   AND (?2 IS NULL OR s.start_ts < ?2)
+                 ORDER BY s.start_ts ASC, s.id ASC",
+            )
+            .map_err(|e| format!("Prepare query_audio_segments_lightweight failed: {}", e))?;
+
+        let rows = stmt
+            .query_map(params![start_ts, end_ts], |row| {
+                let id: i64 = row.get(0)?;
+                let app_id: i64 = row.get(1)?;
+                let raw_start: i64 = row.get(2)?;
+                let raw_end: i64 = row.get(3)?;
+                Ok((id, app_id, raw_start, raw_end))
+            })
+            .map_err(|e| format!("Query audio segments failed: {}", e))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            let (id, app_id, raw_start, raw_end) =
+                r.map_err(|e| format!("Read audio segment row failed: {}", e))?;
+            if let Some(ref allowed) = app_filter {
+                if !allowed.contains(&app_id) {
+                    continue;
+                }
+            }
+            let clipped_start = start_ts.map_or(raw_start, |s| raw_start.max(s));
+            let clipped_end = end_ts.map_or(raw_end, |e| raw_end.min(e));
+            let duration_seconds = clipped_end - clipped_start;
+            if duration_seconds <= 0 {
+                continue;
+            }
+            list.push(PluginAudioSegment {
+                id,
+                app_id,
+                start_ts: clipped_start,
+                end_ts: clipped_end,
+                duration_seconds,
+            });
+        }
+        Ok(list)
+    }
+
+    // ==================== Media Plays ====================
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_media_play(
+        &self,
+        app_id: Option<i64>,
+        source_app_id: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+        cover_hash: Option<&str>,
+        start_ts: i64,
+        end_ts: i64,
+    ) -> Result<i64, String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute(
+                "INSERT INTO media_plays (app_id, source_app_id, title, artist, album, cover_hash, start_ts, end_ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    app_id,
+                    source_app_id,
+                    title,
+                    artist,
+                    album,
+                    cover_hash,
+                    start_ts,
+                    end_ts.max(start_ts)
+                ],
+            )
+            .map_err(|e| format!("Insert media play failed: {}", e))?;
+        Ok(inner.conn.last_insert_rowid())
+    }
+
+    pub fn update_media_play_end(
+        &self,
+        play_id: i64,
+        end_ts: i64,
+        cover_hash: Option<&str>,
+    ) -> Result<(), String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute(
+                "UPDATE media_plays
+                 SET end_ts = MAX(start_ts, ?1),
+                     cover_hash = COALESCE(cover_hash, ?2)
+                 WHERE id = ?3",
+                params![end_ts, cover_hash, play_id],
+            )
+            .map_err(|e| format!("Update media play failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn delete_media_play(&self, play_id: i64) -> Result<(), String> {
+        let inner = self.inner.lock();
+        inner
+            .conn
+            .execute("DELETE FROM media_plays WHERE id = ?1", params![play_id])
+            .map_err(|e| format!("Delete media play failed: {}", e))?;
+        Ok(())
+    }
+
+    pub fn query_media_plays(
+        &self,
+        start_ts: Option<i64>,
+        end_ts: Option<i64>,
+        app_ids: Option<&[i64]>,
+    ) -> Result<Vec<PluginMediaPlay>, String> {
+        if let (Some(s), Some(e)) = (start_ts, end_ts) {
+            if e <= s {
+                return Ok(Vec::new());
+            }
+        }
+
+        let app_filter: Option<HashSet<i64>> = match app_ids {
+            Some(ids) if ids.is_empty() => return Ok(Vec::new()),
+            Some(ids) => Some(ids.iter().copied().collect()),
+            None => None,
+        };
+
+        let inner = self.inner.lock();
+        let mut stmt = inner
+            .conn
+            .prepare(
+                "SELECT m.id, m.app_id, m.source_app_id, m.title, m.artist, m.album,
+                        m.cover_hash, m.start_ts, m.end_ts
+                 FROM media_plays m
+                 LEFT JOIN apps a ON a.id = m.app_id
+                 WHERE (a.id IS NULL OR a.is_ignored = 0)
+                   AND (?1 IS NULL OR m.end_ts > ?1)
+                   AND (?2 IS NULL OR m.start_ts < ?2)
+                 ORDER BY m.start_ts ASC, m.id ASC",
+            )
+            .map_err(|e| format!("Prepare query_media_plays failed: {}", e))?;
+
+        let rows = stmt
+            .query_map(params![start_ts, end_ts], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })
+            .map_err(|e| format!("Query media plays failed: {}", e))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            let (id, app_id, source_app_id, title, artist, album, cover_hash, raw_start, raw_end) =
+                r.map_err(|e| format!("Read media play row failed: {}", e))?;
+            if let Some(ref allowed) = app_filter {
+                match app_id {
+                    Some(aid) if allowed.contains(&aid) => {}
+                    _ => continue,
+                }
+            }
+            let clipped_start = start_ts.map_or(raw_start, |s| raw_start.max(s));
+            let clipped_end = end_ts.map_or(raw_end, |e| raw_end.min(e));
+            let duration_seconds = clipped_end - clipped_start;
+            if duration_seconds <= 0 {
+                continue;
+            }
+            list.push(PluginMediaPlay {
+                id,
+                app_id,
+                source_app_id,
+                title,
+                artist,
+                album,
+                cover_hash,
+                start_ts: clipped_start,
+                end_ts: clipped_end,
+                duration_seconds,
+            });
+        }
+        Ok(list)
+    }
+
     // ==================== Settings ====================
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
@@ -272,6 +555,35 @@ impl Database {
         let json = serde_json::to_string(&sorted)
             .map_err(|e| format!("Serialize enabled_plugins failed: {}", e))?;
         self.set_setting("enabled_plugins", &json)?;
+        Ok(sorted)
+    }
+
+    pub fn get_media_tracked_app_keys(&self) -> Result<HashSet<String>, String> {
+        let raw = self.get_setting("media_tracked_app_keys")?;
+        let Some(json) = raw else {
+            return Ok(HashSet::new());
+        };
+        let list: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+        Ok(list
+            .into_iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect())
+    }
+
+    pub fn set_media_tracked_app_keys(&self, app_keys: &[String]) -> Result<Vec<String>, String> {
+        let mut set = HashSet::new();
+        for key in app_keys {
+            let trimmed = key.trim().to_lowercase();
+            if !trimmed.is_empty() {
+                set.insert(trimmed);
+            }
+        }
+        let mut sorted: Vec<String> = set.into_iter().collect();
+        sorted.sort();
+        let json = serde_json::to_string(&sorted)
+            .map_err(|e| format!("Serialize media_tracked_app_keys failed: {}", e))?;
+        self.set_setting("media_tracked_app_keys", &json)?;
         Ok(sorted)
     }
 
@@ -1719,12 +2031,20 @@ impl Database {
                     return Err("目标目录已存在数据库文件，请选择加载已有数据或覆盖".to_string());
                 }
                 backup_conn_to_path(&inner.conn, &target_db_path)?;
+                copy_dir_if_exists(
+                    &inner.data_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
+                    &target_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
+                );
             }
             MigrateMode::Overwrite => {
                 // Remove stale WAL/SHM files in target if present
                 let _ = fs::remove_file(target_dir.join("timetrace.db-wal"));
                 let _ = fs::remove_file(target_dir.join("timetrace.db-shm"));
                 backup_conn_to_path(&inner.conn, &target_db_path)?;
+                copy_dir_if_exists(
+                    &inner.data_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
+                    &target_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
+                );
             }
             MigrateMode::LoadExisting => {
                 if !target_db_path.exists() {
@@ -1803,6 +2123,31 @@ fn init_schema(conn: &Connection) -> Result<i64, String> {
 
         CREATE INDEX IF NOT EXISTS idx_segments_time ON usage_segments(start_ts, end_ts);
         CREATE INDEX IF NOT EXISTS idx_segments_app_time ON usage_segments(app_id, start_ts, end_ts);
+
+        CREATE TABLE IF NOT EXISTS audio_segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+            start_ts INTEGER NOT NULL,
+            end_ts INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_audio_segments_time ON audio_segments(start_ts, end_ts);
+        CREATE INDEX IF NOT EXISTS idx_audio_segments_app_time ON audio_segments(app_id, start_ts, end_ts);
+
+        CREATE TABLE IF NOT EXISTS media_plays (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            app_id INTEGER REFERENCES apps(id) ON DELETE SET NULL,
+            source_app_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL DEFAULT '',
+            album TEXT NOT NULL DEFAULT '',
+            cover_hash TEXT,
+            start_ts INTEGER NOT NULL,
+            end_ts INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_media_plays_time ON media_plays(start_ts, end_ts);
+        CREATE INDEX IF NOT EXISTS idx_media_plays_app_time ON media_plays(app_id, start_ts, end_ts);
 
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -2216,5 +2561,26 @@ fn normalize_path_cmp(p: &Path) -> String {
     p.to_string_lossy()
         .trim_end_matches(['\\', '/'])
         .to_lowercase()
+}
+
+fn copy_dir_if_exists(src: &Path, dst: &Path) {
+    if !src.is_dir() {
+        return;
+    }
+    if fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let target = dst.join(entry.file_name());
+            if !target.exists() {
+                let _ = fs::copy(&path, &target);
+            }
+        }
+    }
 }
 

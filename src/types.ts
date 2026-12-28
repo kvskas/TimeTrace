@@ -221,3 +221,38 @@ export interface PluginSegment {
   durationSeconds: number;
   isManual: boolean;
 }
+
+export interface PluginAudioSegment {
+  id: number;
+  appId: number;
+  startTs: number;
+  endTs: number;
+  durationSeconds: number;
+}
+
+export interface PluginMediaPlay {
+  id: number;
+  appId: number | null;
+  sourceAppId: string;
+  title: string;
+  artist: string;
+  album: string;
+  coverHash: string | null;
+  startTs: number;
+  endTs: number;
+  durationSeconds: number;
+}
+
+export interface NowPlayingInfo {
+  appId: number | null;
+  appKey: string | null;
+  appName: string | null;
+  sourceAppId: string;
+  title: string;
+  artist: string;
+  album: string;
+  isPlaying: boolean;
+  coverHash: string | null;
+  coverDataUrl: string | null;
+  startedAtTs: number | null;
+}

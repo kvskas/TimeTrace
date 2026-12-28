@@ -1,18 +1,26 @@
 pub mod audio;
 pub mod input;
+pub mod media;
 pub mod power;
 pub mod win32_app;
 
 use crate::db::Database;
-use crate::models::TrackingStatus;
+use crate::media_covers;
+use crate::models::{NowPlayingInfo, TrackingStatus};
 use chrono::Utc;
 use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 
 const WAL_FLUSH_INTERVAL_SECS: i64 = 30;
+const AUDIO_POLL_INTERVAL_SECS: i64 = 2;
+const AUDIO_MIN_DURATION_SECS: i64 = 3;
+const AUDIO_SILENCE_GRACE_SECS: i64 = 3;
+const MEDIA_MIN_PERSIST_SECS: i64 = 10;
+const MEDIA_SILENCE_GRACE_SECS: i64 = 5;
 
 #[derive(Clone)]
 pub struct TrackerController {
@@ -23,6 +31,10 @@ struct TrackerShared {
     db: Arc<Database>,
     state: Mutex<TrackerState>,
     idle_threshold_minutes: AtomicU32,
+    audio_tracking_enabled: AtomicBool,
+    media_tracking_enabled: AtomicBool,
+    media_tracked_app_keys: Mutex<HashSet<String>>,
+    now_playing: Mutex<Option<NowPlayingInfo>>,
     migration_paused: AtomicBool,
     stop_flag: AtomicBool,
     on_pause_changed: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
@@ -36,6 +48,9 @@ struct TrackerState {
     is_suspended: bool,
     is_idle: bool,
     active: Option<ActiveSegment>,
+    active_audio: HashMap<String, ActiveAudioSegment>,
+    active_media: Option<ActiveMediaTrack>,
+    last_audio_poll_ts: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +128,32 @@ struct ActiveSegment {
     last_checkpoint_ts: i64,
 }
 
+struct ActiveAudioSegment {
+    segment_id: Option<i64>,
+    app_id: i64,
+    start_ts: i64,
+    last_sound_ts: i64,
+    last_db_write_ts: i64,
+    last_checkpoint_ts: i64,
+}
+
+struct ActiveMediaTrack {
+    play_id: Option<i64>,
+    signature: String,
+    app_id: Option<i64>,
+    app_key: String,
+    app_name: Option<String>,
+    source_app_id: String,
+    title: String,
+    artist: String,
+    album: String,
+    cover_hash: Option<String>,
+    raw_cover_bytes: Option<Vec<u8>>,
+    start_ts: i64,
+    last_seen_ts: i64,
+    last_db_write_ts: i64,
+}
+
 impl TrackerController {
     pub fn start(db: Arc<Database>, initial_idle_minutes: u32) -> Self {
         let shared = Arc::new(TrackerShared {
@@ -125,8 +166,15 @@ impl TrackerController {
                 is_suspended: false,
                 is_idle: false,
                 active: None,
+                active_audio: HashMap::new(),
+                active_media: None,
+                last_audio_poll_ts: 0,
             }),
             idle_threshold_minutes: AtomicU32::new(initial_idle_minutes.clamp(1, 60)),
+            audio_tracking_enabled: AtomicBool::new(false),
+            media_tracking_enabled: AtomicBool::new(false),
+            media_tracked_app_keys: Mutex::new(HashSet::new()),
+            now_playing: Mutex::new(None),
             migration_paused: AtomicBool::new(false),
             stop_flag: AtomicBool::new(false),
             on_pause_changed: Mutex::new(None),
@@ -159,6 +207,59 @@ impl TrackerController {
             .store(minutes.clamp(1, 60), Ordering::Relaxed);
     }
 
+    pub fn set_plugin_tracking_flags(&self, audio_enabled: bool, media_enabled: bool) {
+        let prev_audio = self
+            .inner
+            .audio_tracking_enabled
+            .swap(audio_enabled, Ordering::AcqRel);
+        let prev_media = self
+            .inner
+            .media_tracking_enabled
+            .swap(media_enabled, Ordering::AcqRel);
+
+        if (prev_audio && !audio_enabled) || (prev_media && !media_enabled) {
+            let mut st = self.inner.state.lock();
+            if prev_audio && !audio_enabled {
+                finalize_all_audio_segments(&self.inner.db, &mut st.active_audio);
+            }
+            if prev_media && !media_enabled {
+                finalize_active_media(&self.inner.db, &mut st.active_media);
+                *self.inner.now_playing.lock() = None;
+            }
+        }
+        if audio_enabled || media_enabled {
+            self.inner.state.lock().last_audio_poll_ts = 0;
+        }
+    }
+
+    pub fn set_media_tracked_app_keys(&self, keys: HashSet<String>) {
+        let normalized: HashSet<String> = keys
+            .into_iter()
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        *self.inner.media_tracked_app_keys.lock() = normalized.clone();
+
+        let mut st = self.inner.state.lock();
+        let should_clear = st
+            .active_media
+            .as_ref()
+            .map(|m| !normalized.contains(&m.app_key.to_lowercase()))
+            .unwrap_or(false);
+        if should_clear {
+            finalize_active_media(&self.inner.db, &mut st.active_media);
+            *self.inner.now_playing.lock() = None;
+        }
+        st.last_audio_poll_ts = 0;
+    }
+
+    pub fn now_playing(&self) -> Option<NowPlayingInfo> {
+        if !self.inner.media_tracking_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.now_playing.lock().clone()
+    }
+
     pub fn is_paused(&self) -> bool {
         self.inner.state.lock().is_paused
     }
@@ -168,7 +269,11 @@ impl TrackerController {
         {
             let mut st = self.inner.state.lock();
             if paused {
-                finalize_active_segment(&self.inner.db, &mut st.active, now, true);
+                finalize_active_segment(&self.inner.db, &mut st.active, now, false);
+                finalize_all_audio_segments(&self.inner.db, &mut st.active_audio);
+                finalize_active_media(&self.inner.db, &mut st.active_media);
+                *self.inner.now_playing.lock() = None;
+                let _ = self.inner.db.checkpoint();
                 st.is_paused = true;
                 st.resume_at_ts = auto_resume_minutes
                     .filter(|&m| m > 0)
@@ -177,6 +282,7 @@ impl TrackerController {
                 st.is_paused = false;
                 st.resume_at_ts = None;
                 st.is_idle = false;
+                st.last_audio_poll_ts = 0;
             }
         }
         self.notify_pause_changed(paused);
@@ -200,7 +306,7 @@ impl TrackerController {
         }
     }
 
-    /// Flush current active segment end timestamp to DB so UI queries show up-to-the-second totals.
+    /// Flush current active segments (foreground, audio, media) to DB so UI queries show up-to-the-second totals.
     pub fn flush_now(&self) {
         if self.inner.migration_paused.load(Ordering::Acquire) {
             return;
@@ -210,6 +316,18 @@ impl TrackerController {
         if let Some(ref mut seg) = st.active {
             if now - seg.start_ts >= 1 {
                 persist_or_update_segment(&self.inner.db, seg, now);
+            }
+        }
+        for seg in st.active_audio.values_mut() {
+            let last_sound = seg.last_sound_ts;
+            if last_sound - seg.start_ts >= AUDIO_MIN_DURATION_SECS {
+                persist_or_update_audio_segment(&self.inner.db, seg, last_sound);
+            }
+        }
+        if let Some(ref mut track) = st.active_media {
+            let last_seen = track.last_seen_ts;
+            if last_seen - track.start_ts >= MEDIA_MIN_PERSIST_SECS {
+                persist_or_update_media_track(&self.inner.db, track, last_seen);
             }
         }
     }
@@ -224,25 +342,32 @@ impl TrackerController {
         finalize_active_segment(&self.inner.db, &mut st.active, now, false);
     }
 
-    /// Pause all DB writes and finalize current segment before data directory migration.
+    /// Pause all DB writes and finalize current segments before data directory migration.
     pub fn begin_migration_pause(&self) {
         self.inner.migration_paused.store(true, Ordering::Release);
         let now = Utc::now().timestamp();
         let mut st = self.inner.state.lock();
-        finalize_active_segment(&self.inner.db, &mut st.active, now, true);
+        finalize_active_segment(&self.inner.db, &mut st.active, now, false);
+        finalize_all_audio_segments(&self.inner.db, &mut st.active_audio);
+        finalize_active_media(&self.inner.db, &mut st.active_media);
+        *self.inner.now_playing.lock() = None;
         let _ = self.inner.db.checkpoint_truncate();
     }
 
     pub fn end_migration_pause(&self) {
+        self.inner.state.lock().last_audio_poll_ts = 0;
         self.inner.migration_paused.store(false, Ordering::Release);
     }
 
-    /// Gracefully stop tracker and flush active segment before exiting app.
+    /// Gracefully stop tracker and flush active segments before exiting app.
     pub fn shutdown(&self) {
         self.inner.stop_flag.store(true, Ordering::Release);
         let now = Utc::now().timestamp();
         let mut st = self.inner.state.lock();
-        finalize_active_segment(&self.inner.db, &mut st.active, now, true);
+        finalize_active_segment(&self.inner.db, &mut st.active, now, false);
+        finalize_all_audio_segments(&self.inner.db, &mut st.active_audio);
+        finalize_active_media(&self.inner.db, &mut st.active_media);
+        *self.inner.now_playing.lock() = None;
         let _ = self.inner.db.checkpoint_truncate();
     }
 
@@ -288,13 +413,19 @@ fn handle_win_event(shared: &Arc<TrackerShared>, ev: power::WinEvent) {
         }
         power::WinEvent::SessionLocked => {
             st.is_locked = true;
-            finalize_active_segment(&shared.db, &mut st.active, now, true);
+            finalize_active_segment(&shared.db, &mut st.active, now, false);
+            finalize_all_audio_segments(&shared.db, &mut st.active_audio);
+            finalize_active_media(&shared.db, &mut st.active_media);
+            *shared.now_playing.lock() = None;
+            let _ = shared.db.checkpoint();
         }
         power::WinEvent::SessionUnlocked => {
             st.is_locked = false;
             st.is_idle = false;
+            st.last_audio_poll_ts = 0;
         }
         power::WinEvent::DisplayOff => {
+            // Stop foreground screen time when display turns off, but keep background audio/SMTC running.
             st.is_display_off = true;
             finalize_active_segment(&shared.db, &mut st.active, now, true);
         }
@@ -304,11 +435,16 @@ fn handle_win_event(shared: &Arc<TrackerShared>, ev: power::WinEvent) {
         }
         power::WinEvent::SystemSuspend => {
             st.is_suspended = true;
-            finalize_active_segment(&shared.db, &mut st.active, now, true);
+            finalize_active_segment(&shared.db, &mut st.active, now, false);
+            finalize_all_audio_segments(&shared.db, &mut st.active_audio);
+            finalize_active_media(&shared.db, &mut st.active_media);
+            *shared.now_playing.lock() = None;
+            let _ = shared.db.checkpoint();
         }
         power::WinEvent::SystemResume => {
             st.is_suspended = false;
             st.is_idle = false;
+            st.last_audio_poll_ts = 0;
         }
     }
 }
@@ -336,7 +472,44 @@ fn tick_once(
             }
         }
 
-        if st.is_paused || st.is_locked || st.is_display_off || st.is_suspended {
+        if st.is_paused || st.is_locked || st.is_suspended {
+            finalize_active_segment(&shared.db, &mut st.active, now, false);
+            finalize_all_audio_segments(&shared.db, &mut st.active_audio);
+            finalize_active_media(&shared.db, &mut st.active_media);
+            *shared.now_playing.lock() = None;
+            let _ = shared.db.checkpoint();
+            return;
+        }
+
+        let mut audio_snap: Option<audio::ActiveAudioSnapshot> = None;
+        let audio_enabled = shared.audio_tracking_enabled.load(Ordering::Acquire);
+        let media_enabled = shared.media_tracking_enabled.load(Ordering::Acquire);
+
+        // Background audio & music-pool-scoped SMTC polling (runs even during idle & display-off)
+        if (audio_enabled || media_enabled) && now - st.last_audio_poll_ts >= AUDIO_POLL_INTERVAL_SECS {
+            st.last_audio_poll_ts = now;
+            let snap = audio_snap.get_or_insert_with(audio::snapshot_active_audio);
+            let active_audio_app_keys = update_background_audio(
+                &shared.db,
+                &mut st.active_audio,
+                snap.active_pids(),
+                now,
+                audio_enabled,
+            );
+            if media_enabled {
+                let allowed_keys = shared.media_tracked_app_keys.lock().clone();
+                let np = update_background_media(
+                    &shared.db,
+                    &mut st.active_media,
+                    &allowed_keys,
+                    &active_audio_app_keys,
+                    now,
+                );
+                *shared.now_playing.lock() = np;
+            }
+        }
+
+        if st.is_display_off {
             finalize_active_segment(&shared.db, &mut st.active, now, true);
             return;
         }
@@ -345,7 +518,6 @@ fn tick_once(
         let activity = input_monitor.activity();
         let raw_idle_secs = activity.effective_idle_secs();
         let threshold_secs = (shared.idle_threshold_minutes.load(Ordering::Relaxed) as u64) * 60;
-        let mut audio_snap: Option<audio::ActiveAudioSnapshot> = None;
 
         // Check foreground-only audio keepalive when idle is growing
         let fg_playing_audio = if raw_idle_secs >= 2 {
@@ -558,5 +730,329 @@ fn finalize_active_segment(
     }
     if do_checkpoint {
         let _ = db.checkpoint();
+    }
+}
+
+fn update_background_audio(
+    db: &Database,
+    active_audio: &mut HashMap<String, ActiveAudioSegment>,
+    active_pids: &[u32],
+    now: i64,
+    persist_audio: bool,
+) -> Vec<String> {
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut active_app_keys: Vec<String> = Vec::new();
+    let mut need_checkpoint = false;
+
+    for &pid in active_pids {
+        let Some(info) = win32_app::resolve_process_app_info(pid) else {
+            continue;
+        };
+        if !seen_keys.insert(info.app_key.clone()) {
+            continue;
+        }
+        active_app_keys.push(info.app_key.clone());
+
+        if !persist_audio {
+            continue;
+        }
+
+        if let Some(seg) = active_audio.get_mut(&info.app_key) {
+            if db.is_app_ignored(seg.app_id).unwrap_or(false) {
+                let removed = active_audio.remove(&info.app_key);
+                if let Some(r) = removed {
+                    finalize_single_audio_segment(db, r);
+                }
+                continue;
+            }
+            seg.last_sound_ts = now;
+            if seg.segment_id.is_none() && now - seg.start_ts >= AUDIO_MIN_DURATION_SECS {
+                persist_or_update_audio_segment(db, seg, now);
+            } else if seg.segment_id.is_some()
+                && now - seg.last_db_write_ts >= WAL_FLUSH_INTERVAL_SECS
+            {
+                persist_or_update_audio_segment(db, seg, now);
+                if now - seg.last_checkpoint_ts >= WAL_FLUSH_INTERVAL_SECS {
+                    seg.last_checkpoint_ts = now;
+                    need_checkpoint = true;
+                }
+            }
+        } else if let Ok((app_id, is_ignored)) = db.upsert_app(
+            &info.app_key,
+            &info.exe_name,
+            &info.display_name,
+            info.exe_path.as_deref(),
+            info.icon_base64.as_deref(),
+            now,
+        ) {
+            if !is_ignored {
+                active_audio.insert(
+                    info.app_key.clone(),
+                    ActiveAudioSegment {
+                        segment_id: None,
+                        app_id,
+                        start_ts: now,
+                        last_sound_ts: now,
+                        last_db_write_ts: now,
+                        last_checkpoint_ts: now,
+                    },
+                );
+            }
+        }
+    }
+
+    if persist_audio {
+        let expired_keys: Vec<String> = active_audio
+            .iter()
+            .filter(|(k, seg)| {
+                !seen_keys.contains(*k) && now - seg.last_sound_ts > AUDIO_SILENCE_GRACE_SECS
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired_keys {
+            if let Some(seg) = active_audio.remove(&key) {
+                finalize_single_audio_segment(db, seg);
+            }
+        }
+    }
+
+    if need_checkpoint {
+        let _ = db.checkpoint();
+    }
+
+    active_app_keys
+}
+
+fn persist_or_update_audio_segment(db: &Database, seg: &mut ActiveAudioSegment, end_ts: i64) {
+    match seg.segment_id {
+        None => {
+            if let Ok(id) = db.insert_audio_segment(seg.app_id, seg.start_ts, end_ts) {
+                seg.segment_id = Some(id);
+                seg.last_db_write_ts = end_ts;
+            }
+        }
+        Some(id) => {
+            if db.update_audio_segment_end(id, end_ts).is_ok() {
+                seg.last_db_write_ts = end_ts;
+            }
+        }
+    }
+}
+
+fn finalize_single_audio_segment(db: &Database, seg: ActiveAudioSegment) {
+    let dur = seg.last_sound_ts - seg.start_ts;
+    if dur < AUDIO_MIN_DURATION_SECS {
+        if let Some(id) = seg.segment_id {
+            let _ = db.delete_audio_segment(id);
+        }
+    } else {
+        match seg.segment_id {
+            Some(id) => {
+                let _ = db.update_audio_segment_end(id, seg.last_sound_ts);
+            }
+            None => {
+                let _ = db.insert_audio_segment(seg.app_id, seg.start_ts, seg.last_sound_ts);
+            }
+        }
+    }
+}
+
+fn finalize_all_audio_segments(
+    db: &Database,
+    active_audio: &mut HashMap<String, ActiveAudioSegment>,
+) {
+    let entries: Vec<ActiveAudioSegment> = active_audio.drain().map(|(_, v)| v).collect();
+    for seg in entries {
+        finalize_single_audio_segment(db, seg);
+    }
+}
+
+fn update_background_media(
+    db: &Database,
+    active_media: &mut Option<ActiveMediaTrack>,
+    allowed_app_keys: &HashSet<String>,
+    active_audio_app_keys: &[String],
+    now: i64,
+) -> Option<NowPlayingInfo> {
+    if allowed_app_keys.is_empty() {
+        finalize_active_media(db, active_media);
+        return None;
+    }
+
+    let prev_sig = active_media.as_ref().map(|m| m.signature.as_str());
+    let prev_has_cover = active_media
+        .as_ref()
+        .map(|m| m.cover_hash.is_some() || m.raw_cover_bytes.is_some())
+        .unwrap_or(false);
+
+    let polled = media::poll_smtc_playing_session(
+        allowed_app_keys,
+        active_audio_app_keys,
+        prev_sig,
+        prev_has_cover,
+    );
+
+    let Some(res) = polled else {
+        if let Some(ref track) = *active_media {
+            if now - track.last_seen_ts > MEDIA_SILENCE_GRACE_SECS {
+                finalize_active_media(db, active_media);
+            }
+        }
+        return None;
+    };
+
+    let sig = media::build_track_signature(
+        &res.matched_app_key,
+        &res.title,
+        &res.artist,
+        &res.album,
+    );
+
+    let same_track = active_media
+        .as_ref()
+        .map(|m| m.signature == sig)
+        .unwrap_or(false);
+
+    if same_track {
+        if let Some(ref mut track) = *active_media {
+            track.last_seen_ts = now;
+            if track.cover_hash.is_none() && track.raw_cover_bytes.is_none() {
+                if let Some(bytes) = res.thumbnail_bytes {
+                    track.raw_cover_bytes = Some(bytes);
+                }
+            }
+            if track.app_id.is_none() {
+                if let Ok(Some((id, name, is_ignored))) = db.find_app_by_key(&track.app_key) {
+                    if is_ignored {
+                        finalize_active_media(db, active_media);
+                        return None;
+                    }
+                    track.app_id = Some(id);
+                    track.app_name = Some(name);
+                }
+            } else if let Some(aid) = track.app_id {
+                if db.is_app_ignored(aid).unwrap_or(false) {
+                    finalize_active_media(db, active_media);
+                    return None;
+                }
+            }
+
+            if track.last_seen_ts - track.start_ts >= MEDIA_MIN_PERSIST_SECS {
+                if track.play_id.is_none()
+                    || track.cover_hash.is_none() && track.raw_cover_bytes.is_some()
+                    || now - track.last_db_write_ts >= WAL_FLUSH_INTERVAL_SECS
+                {
+                    persist_or_update_media_track(db, track, now);
+                }
+            }
+        }
+    } else {
+        finalize_active_media(db, active_media);
+
+        let (app_id, app_name, is_ignored) = match db.find_app_by_key(&res.matched_app_key) {
+            Ok(Some((id, name, ignored))) => (Some(id), Some(name), ignored),
+            _ => (None, None, false),
+        };
+        if is_ignored {
+            return None;
+        }
+
+        *active_media = Some(ActiveMediaTrack {
+            play_id: None,
+            signature: sig,
+            app_id,
+            app_key: res.matched_app_key,
+            app_name,
+            source_app_id: res.source_app_id,
+            title: res.title,
+            artist: res.artist,
+            album: res.album,
+            cover_hash: None,
+            raw_cover_bytes: res.thumbnail_bytes,
+            start_ts: now,
+            last_seen_ts: now,
+            last_db_write_ts: now,
+        });
+    }
+
+    active_media.as_ref().map(|track| {
+        let cover_data_url = track
+            .raw_cover_bytes
+            .as_deref()
+            .and_then(media_covers::bytes_to_data_url)
+            .or_else(|| {
+                track
+                    .cover_hash
+                    .as_deref()
+                    .and_then(|k| media_covers::load_cover_data_url(&db.data_dir(), k))
+            });
+        NowPlayingInfo {
+            app_id: track.app_id,
+            app_key: Some(track.app_key.clone()),
+            app_name: track.app_name.clone(),
+            source_app_id: track.source_app_id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            is_playing: true,
+            cover_hash: track.cover_hash.clone(),
+            cover_data_url,
+            started_at_ts: Some(track.start_ts),
+        }
+    })
+}
+
+fn ensure_media_cover_saved(db: &Database, track: &mut ActiveMediaTrack) {
+    if track.cover_hash.is_some() {
+        return;
+    }
+    if let Some(ref bytes) = track.raw_cover_bytes {
+        if let Ok(Some(key)) = media_covers::save_cover_bytes(&db.data_dir(), bytes) {
+            track.cover_hash = Some(key);
+        }
+    }
+}
+
+fn persist_or_update_media_track(db: &Database, track: &mut ActiveMediaTrack, end_ts: i64) {
+    ensure_media_cover_saved(db, track);
+    match track.play_id {
+        None => {
+            if let Ok(id) = db.insert_media_play(
+                track.app_id,
+                &track.source_app_id,
+                &track.title,
+                &track.artist,
+                &track.album,
+                track.cover_hash.as_deref(),
+                track.start_ts,
+                end_ts,
+            ) {
+                track.play_id = Some(id);
+                track.last_db_write_ts = end_ts;
+            }
+        }
+        Some(id) => {
+            if db
+                .update_media_play_end(id, end_ts, track.cover_hash.as_deref())
+                .is_ok()
+            {
+                track.last_db_write_ts = end_ts;
+            }
+        }
+    }
+}
+
+fn finalize_active_media(db: &Database, active_media: &mut Option<ActiveMediaTrack>) {
+    let Some(mut track) = active_media.take() else {
+        return;
+    };
+    let dur = track.last_seen_ts - track.start_ts;
+    if dur < MEDIA_MIN_PERSIST_SECS {
+        if let Some(id) = track.play_id {
+            let _ = db.delete_media_play(id);
+        }
+    } else {
+        let last_seen = track.last_seen_ts;
+        persist_or_update_media_track(db, &mut track, last_seen);
     }
 }

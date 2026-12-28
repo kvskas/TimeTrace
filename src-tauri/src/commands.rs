@@ -1,14 +1,17 @@
 use crate::autostart;
 use crate::db::Database;
+use crate::media_covers;
 use crate::models::{
     AppInfo, AppSettings, BuiltinPluginTemplate, Category, ConflictMode, DeleteRangePreview,
     ExeInspectResult, HomeStats, ManualSegmentPreview, ManualSegmentResult, MigrateMode,
-    PatinaImportPreview, PatinaImportResult, PluginBundle, PluginInfo, PluginSegment,
-    ReassignResult, TargetDirCheck, TimelineSegment, TrackingStatus,
+    NowPlayingInfo, PatinaImportPreview, PatinaImportResult, PluginAudioSegment, PluginBundle,
+    PluginInfo, PluginMediaPlay, PluginSegment, ReassignResult, TargetDirCheck, TimelineSegment,
+    TrackingStatus,
 };
 use crate::plugins;
 use crate::tracker::{win32_app, TrackerController};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -411,12 +414,13 @@ pub fn migrate_data_dir(
     state.tracker.end_migration_pause();
 
     if res.is_ok() {
-        // Reload idle threshold from potentially newly loaded database
+        // Reload idle threshold and plugin tracking flags from potentially newly loaded database
         if let Ok(settings) = state.db.get_settings(autostart::is_autostart_enabled()) {
             state
                 .tracker
                 .set_idle_threshold_minutes(settings.idle_threshold_minutes);
         }
+        sync_plugin_tracking_state(&state.db, &state.tracker);
     }
     res
 }
@@ -475,6 +479,16 @@ pub fn execute_patina_import(
 
 // ==================== Plugins ====================
 
+pub fn sync_plugin_tracking_state(db: &Database, tracker: &TrackerController) {
+    let enabled = db.get_enabled_plugins().unwrap_or_default();
+    let (audio_enabled, media_enabled) =
+        plugins::compute_enabled_plugin_capabilities(&db.data_dir(), &enabled);
+    if let Ok(keys) = db.get_media_tracked_app_keys() {
+        tracker.set_media_tracked_app_keys(keys);
+    }
+    tracker.set_plugin_tracking_flags(audio_enabled, media_enabled);
+}
+
 #[tauri::command]
 pub fn list_plugins(state: State<'_, AppState>) -> Result<Vec<PluginInfo>, String> {
     let enabled = state.db.get_enabled_plugins()?;
@@ -494,6 +508,7 @@ pub fn install_builtin_plugin_template(
 ) -> Result<PluginInfo, String> {
     let info = plugins::install_builtin_template(&state.db.data_dir(), &template_id, overwrite)?;
     let _ = state.db.set_plugin_enabled(&info.id, true)?;
+    sync_plugin_tracking_state(&state.db, &state.tracker);
     Ok(info)
 }
 
@@ -504,7 +519,9 @@ pub fn set_plugin_enabled(
     enabled: bool,
 ) -> Result<Vec<String>, String> {
     plugins::validate_plugin_id(&plugin_id)?;
-    state.db.set_plugin_enabled(&plugin_id, enabled)
+    let list = state.db.set_plugin_enabled(&plugin_id, enabled)?;
+    sync_plugin_tracking_state(&state.db, &state.tracker);
+    Ok(list)
 }
 
 #[tauri::command]
@@ -543,6 +560,71 @@ pub fn query_plugin_segments(
     state
         .db
         .query_segments_lightweight(start_ts, end_ts, app_ids.as_deref())
+}
+
+#[tauri::command]
+pub fn query_plugin_audio_segments(
+    state: State<'_, AppState>,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+    app_ids: Option<Vec<i64>>,
+) -> Result<Vec<PluginAudioSegment>, String> {
+    state.tracker.flush_now();
+    state
+        .db
+        .query_audio_segments_lightweight(start_ts, end_ts, app_ids.as_deref())
+}
+
+#[tauri::command]
+pub fn get_plugin_now_playing(state: State<'_, AppState>) -> Result<Option<NowPlayingInfo>, String> {
+    Ok(state.tracker.now_playing())
+}
+
+#[tauri::command]
+pub fn query_plugin_media_plays(
+    state: State<'_, AppState>,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+    app_ids: Option<Vec<i64>>,
+) -> Result<Vec<PluginMediaPlay>, String> {
+    state.tracker.flush_now();
+    state
+        .db
+        .query_media_plays(start_ts, end_ts, app_ids.as_deref())
+}
+
+#[tauri::command]
+pub fn get_plugin_media_covers(
+    state: State<'_, AppState>,
+    hashes: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    Ok(media_covers::load_covers_as_data_urls(
+        &state.db.data_dir(),
+        &hashes,
+    ))
+}
+
+#[tauri::command]
+pub fn get_plugin_media_tracked_apps(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let mut keys: Vec<String> = state
+        .db
+        .get_media_tracked_app_keys()?
+        .into_iter()
+        .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+#[tauri::command]
+pub fn set_plugin_media_tracked_apps(
+    state: State<'_, AppState>,
+    app_keys: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let saved = state.db.set_media_tracked_app_keys(&app_keys)?;
+    state
+        .tracker
+        .set_media_tracked_app_keys(saved.iter().cloned().collect());
+    Ok(saved)
 }
 
 #[tauri::command]

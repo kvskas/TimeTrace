@@ -27,6 +27,12 @@ const RPC_PERMISSION_MAP: Record<string, string | null> = {
   getApps: "apps:read",
   getStats: "stats:read",
   querySegments: "segments:read",
+  queryAudioSegments: "audio:read",
+  getNowPlaying: "media:read",
+  queryMediaPlays: "media:read",
+  getMediaCovers: "media:read",
+  getMediaTrackedApps: "media:read",
+  setMediaTrackedApps: "media:read",
   "storage.get": "storage",
   "storage.set": "storage",
 };
@@ -139,6 +145,24 @@ function buildBridgeScript(params: {
     },
     querySegments: function(params) {
       return call("querySegments", params || {});
+    },
+    queryAudioSegments: function(params) {
+      return call("queryAudioSegments", params || {});
+    },
+    getNowPlaying: function() {
+      return call("getNowPlaying");
+    },
+    queryMediaPlays: function(params) {
+      return call("queryMediaPlays", params || {});
+    },
+    getMediaCovers: function(hashes) {
+      return call("getMediaCovers", { hashes: Array.isArray(hashes) ? hashes : [] });
+    },
+    getMediaTrackedApps: function() {
+      return call("getMediaTrackedApps");
+    },
+    setMediaTrackedApps: function(appKeys) {
+      return call("setMediaTrackedApps", { appKeys: Array.isArray(appKeys) ? appKeys : [] });
     },
     storage: {
       get: function() { return call("storage.get"); },
@@ -332,6 +356,62 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
                   .map((n) => Math.floor(n))
               : null;
             reply(true, await api.queryPluginSegments({ startTs, endTs, appIds }));
+            break;
+          }
+          case "queryAudioSegments": {
+            const startTs =
+              typeof p.startTs === "number" && Number.isFinite(p.startTs)
+                ? Math.floor(p.startTs)
+                : null;
+            const endTs =
+              typeof p.endTs === "number" && Number.isFinite(p.endTs)
+                ? Math.floor(p.endTs)
+                : null;
+            const appIds = Array.isArray(p.appIds)
+              ? p.appIds
+                  .map((x) => Number(x))
+                  .filter((n) => Number.isFinite(n))
+                  .map((n) => Math.floor(n))
+              : null;
+            reply(true, await api.queryPluginAudioSegments({ startTs, endTs, appIds }));
+            break;
+          }
+          case "getNowPlaying":
+            reply(true, await api.getPluginNowPlaying());
+            break;
+          case "queryMediaPlays": {
+            const startTs =
+              typeof p.startTs === "number" && Number.isFinite(p.startTs)
+                ? Math.floor(p.startTs)
+                : null;
+            const endTs =
+              typeof p.endTs === "number" && Number.isFinite(p.endTs)
+                ? Math.floor(p.endTs)
+                : null;
+            const appIds = Array.isArray(p.appIds)
+              ? p.appIds
+                  .map((x) => Number(x))
+                  .filter((n) => Number.isFinite(n))
+                  .map((n) => Math.floor(n))
+              : null;
+            reply(true, await api.queryPluginMediaPlays({ startTs, endTs, appIds }));
+            break;
+          }
+          case "getMediaCovers": {
+            const hashes = Array.isArray(p.hashes)
+              ? p.hashes.filter((h): h is string => typeof h === "string")
+              : [];
+            reply(true, await api.getPluginMediaCovers(hashes));
+            break;
+          }
+          case "getMediaTrackedApps":
+            reply(true, await api.getPluginMediaTrackedApps());
+            break;
+          case "setMediaTrackedApps": {
+            const appKeys = Array.isArray(p.appKeys)
+              ? p.appKeys.filter((k): k is string => typeof k === "string")
+              : [];
+            reply(true, await api.setPluginMediaTrackedApps(appKeys));
             break;
           }
           case "storage.get":

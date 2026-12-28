@@ -264,3 +264,44 @@ pub struct PluginSegment {
     pub duration_seconds: i64,
     pub is_manual: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAudioSegment {
+    pub id: i64,
+    pub app_id: i64,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub duration_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginMediaPlay {
+    pub id: i64,
+    pub app_id: Option<i64>,
+    pub source_app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub cover_hash: Option<String>,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub duration_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NowPlayingInfo {
+    pub app_id: Option<i64>,
+    pub app_key: Option<String>,
+    pub app_name: Option<String>,
+    pub source_app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub is_playing: bool,
+    pub cover_hash: Option<String>,
+    pub cover_data_url: Option<String>,
+    pub started_at_ts: Option<i64>,
+}

@@ -13,10 +13,13 @@ import type {
   ManualSegmentPreview,
   ManualSegmentResult,
   MigrateMode,
+  NowPlayingInfo,
   PatinaImportPreview,
   PatinaImportResult,
+  PluginAudioSegment,
   PluginBundle,
   PluginInfo,
+  PluginMediaPlay,
   PluginSegment,
   ReassignResult,
   TargetDirCheck,
@@ -305,6 +308,40 @@ export const api = {
       endTs: params.endTs ?? null,
       appIds: params.appIds && params.appIds.length > 0 ? params.appIds : null,
     }),
+
+  queryPluginAudioSegments: (params: {
+    startTs?: number | null;
+    endTs?: number | null;
+    appIds?: number[] | null;
+  }) =>
+    invoke<PluginAudioSegment[]>("query_plugin_audio_segments", {
+      startTs: params.startTs ?? null,
+      endTs: params.endTs ?? null,
+      appIds: params.appIds && params.appIds.length > 0 ? params.appIds : null,
+    }),
+
+  getPluginNowPlaying: () =>
+    invoke<NowPlayingInfo | null>("get_plugin_now_playing"),
+
+  queryPluginMediaPlays: (params: {
+    startTs?: number | null;
+    endTs?: number | null;
+    appIds?: number[] | null;
+  }) =>
+    invoke<PluginMediaPlay[]>("query_plugin_media_plays", {
+      startTs: params.startTs ?? null,
+      endTs: params.endTs ?? null,
+      appIds: params.appIds && params.appIds.length > 0 ? params.appIds : null,
+    }),
+
+  getPluginMediaCovers: (hashes: string[]) =>
+    invoke<Record<string, string>>("get_plugin_media_covers", { hashes }),
+
+  getPluginMediaTrackedApps: () =>
+    invoke<string[]>("get_plugin_media_tracked_apps"),
+
+  setPluginMediaTrackedApps: (appKeys: string[]) =>
+    invoke<string[]>("set_plugin_media_tracked_apps", { appKeys }),
 
   openPluginsDir: () => invoke<void>("open_plugins_dir"),
 

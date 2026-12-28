@@ -13,6 +13,8 @@ const ALLOWED_PERMISSIONS: &[&str] = &[
     "apps:read",
     "stats:read",
     "segments:read",
+    "audio:read",
+    "media:read",
     "storage",
     "network",
 ];
@@ -23,6 +25,11 @@ const GAME_STATS_MANIFEST: &str = include_str!("../plugin_templates/game-stats/m
 const GAME_STATS_INDEX_HTML: &str = include_str!("../plugin_templates/game-stats/index.html");
 const GAME_STATS_STYLE_CSS: &str = include_str!("../plugin_templates/game-stats/style.css");
 const GAME_STATS_MAIN_JS: &str = include_str!("../plugin_templates/game-stats/main.js");
+
+const MUSIC_STATS_MANIFEST: &str = include_str!("../plugin_templates/music-stats/manifest.json");
+const MUSIC_STATS_INDEX_HTML: &str = include_str!("../plugin_templates/music-stats/index.html");
+const MUSIC_STATS_STYLE_CSS: &str = include_str!("../plugin_templates/music-stats/style.css");
+const MUSIC_STATS_MAIN_JS: &str = include_str!("../plugin_templates/music-stats/main.js");
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -524,16 +531,51 @@ pub fn set_plugin_storage(
     Ok(())
 }
 
+/// Compute `(audio_tracking_enabled, media_tracking_enabled)` from currently enabled valid plugins.
+pub fn compute_enabled_plugin_capabilities(
+    data_dir: &Path,
+    enabled_ids: &HashSet<String>,
+) -> (bool, bool) {
+    let Ok(list) = list_plugins(data_dir, enabled_ids) else {
+        return (false, false);
+    };
+    let mut audio = false;
+    let mut media = false;
+    for p in list {
+        if !p.enabled || p.load_error.is_some() {
+            continue;
+        }
+        if p.permissions.iter().any(|perm| perm == "audio:read") {
+            audio = true;
+        }
+        if p.permissions.iter().any(|perm| perm == "media:read") {
+            media = true;
+        }
+    }
+    (audio, media)
+}
+
 pub fn list_builtin_templates(data_dir: &Path) -> Vec<BuiltinPluginTemplate> {
-    let installed = plugins_dir(data_dir).join("game-stats").is_dir();
-    vec![BuiltinPluginTemplate {
-        id: "game-stats".to_string(),
-        name: "游戏时间统计".to_string(),
-        version: "1.0.0".to_string(),
-        description: "统计游戏总时长、占比饼图、24小时游玩时段分布、自定义本地标签与单游戏下钻详情".to_string(),
-        icon: "gamepad".to_string(),
-        installed,
-    }]
+    let game_installed = plugins_dir(data_dir).join("game-stats").is_dir();
+    let music_installed = plugins_dir(data_dir).join("music-stats").is_dir();
+    vec![
+        BuiltinPluginTemplate {
+            id: "game-stats".to_string(),
+            name: "游戏时间统计".to_string(),
+            version: "1.0.0".to_string(),
+            description: "统计游戏总时长、占比饼图、24小时游玩时段分布、自定义本地标签与单游戏下钻详情".to_string(),
+            icon: "gamepad".to_string(),
+            installed: game_installed,
+        },
+        BuiltinPluginTemplate {
+            id: "music-stats".to_string(),
+            name: "音乐时间统计".to_string(),
+            version: "1.0.0".to_string(),
+            description: "按需记录后台音频时长与音乐池曲目封面，支持专辑封面墙、伴随前台活动联动分析、24小时分布与每日趋势".to_string(),
+            icon: "music".to_string(),
+            installed: music_installed,
+        },
+    ]
 }
 
 pub fn install_builtin_template(
@@ -541,28 +583,34 @@ pub fn install_builtin_template(
     template_id: &str,
     overwrite: bool,
 ) -> Result<PluginInfo, String> {
-    if template_id != "game-stats" {
-        return Err(format!("未知的官方示例模板: {}", template_id));
-    }
-    let target_dir = plugins_dir(data_dir).join("game-stats");
+    let files: [(&str, &str); 4] = match template_id {
+        "game-stats" => [
+            ("manifest.json", GAME_STATS_MANIFEST),
+            ("index.html", GAME_STATS_INDEX_HTML),
+            ("style.css", GAME_STATS_STYLE_CSS),
+            ("main.js", GAME_STATS_MAIN_JS),
+        ],
+        "music-stats" => [
+            ("manifest.json", MUSIC_STATS_MANIFEST),
+            ("index.html", MUSIC_STATS_INDEX_HTML),
+            ("style.css", MUSIC_STATS_STYLE_CSS),
+            ("main.js", MUSIC_STATS_MAIN_JS),
+        ],
+        _ => return Err(format!("未知的官方示例模板: {}", template_id)),
+    };
+    let target_dir = plugins_dir(data_dir).join(template_id);
     if target_dir.exists() && !overwrite {
         return Err("插件目录已存在，如需覆盖请使用「重置官方模板」".to_string());
     }
     fs::create_dir_all(&target_dir)
         .map_err(|e| format!("创建插件目录 {:?} 失败: {}", target_dir, e))?;
 
-    let files = [
-        ("manifest.json", GAME_STATS_MANIFEST),
-        ("index.html", GAME_STATS_INDEX_HTML),
-        ("style.css", GAME_STATS_STYLE_CSS),
-        ("main.js", GAME_STATS_MAIN_JS),
-    ];
     for (filename, content) in files {
         fs::write(target_dir.join(filename), content)
             .map_err(|e| format!("写入模板文件 {} 失败: {}", filename, e))?;
     }
 
-    let manifest = parse_and_validate_manifest(&target_dir, "game-stats")?;
+    let manifest = parse_and_validate_manifest(&target_dir, template_id)?;
     let has_network_permission = manifest.permissions.iter().any(|p| p == "network");
     Ok(PluginInfo {
         id: manifest.id,

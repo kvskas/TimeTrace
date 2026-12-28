@@ -10,7 +10,7 @@ use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 #[cfg(windows)]
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, MMDeviceEnumerator,
+    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 #[cfg(windows)]
 use windows::Win32::System::Com::{
@@ -37,6 +37,11 @@ pub struct ActiveAudioSnapshot {
 
 #[cfg(windows)]
 impl ActiveAudioSnapshot {
+    /// Returns all PIDs currently outputting non-silent audio in this snapshot.
+    pub fn active_pids(&self) -> &[u32] {
+        &self.pids
+    }
+
     /// Returns true if the given process (same PID, same exe path, or same process tree)
     /// is actively outputting non-silent audio in this snapshot.
     pub fn matches_process(&mut self, fg_pid: u32, fg_exe_path: Option<&str>) -> bool {
@@ -69,7 +74,8 @@ impl ActiveAudioSnapshot {
     }
 }
 
-/// Snapshot all processes currently outputting non-silent audio via WASAPI.
+/// Snapshot all processes currently outputting non-silent audio via WASAPI
+/// across all active render endpoints (speakers, headphones, USB DACs, etc.).
 #[cfg(windows)]
 pub fn snapshot_active_audio() -> ActiveAudioSnapshot {
     let mut snapshot = ActiveAudioSnapshot::default();
@@ -84,55 +90,66 @@ pub fn snapshot_active_audio() -> ActiveAudioSnapshot {
                 Err(_) => return snapshot,
             };
 
-        let device = match enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
-            Ok(d) => d,
-            Err(_) => return snapshot,
-        };
-
-        let manager: IAudioSessionManager2 = match device.Activate(CLSCTX_ALL, None) {
-            Ok(m) => m,
-            Err(_) => return snapshot,
-        };
-
-        let session_enum = match manager.GetSessionEnumerator() {
-            Ok(s) => s,
-            Err(_) => return snapshot,
-        };
-
-        let count = match session_enum.GetCount() {
-            Ok(c) => c,
-            Err(_) => return snapshot,
-        };
-
-        for i in 0..count {
-            let Ok(ctrl) = session_enum.GetSession(i) else {
-                continue;
-            };
-            let Ok(state) = ctrl.GetState() else {
-                continue;
-            };
-            if state != AudioSessionStateActive {
-                continue;
+        let mut devices: Vec<IMMDevice> = Vec::new();
+        if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            if let Ok(dev_count) = collection.GetCount() {
+                for idx in 0..dev_count {
+                    if let Ok(dev) = collection.Item(idx) {
+                        devices.push(dev);
+                    }
+                }
             }
-            let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() else {
-                continue;
-            };
-            let peak = meter.GetPeakValue().unwrap_or(0.0);
-            if peak <= PEAK_THRESHOLD {
-                continue;
+        }
+        if devices.is_empty() {
+            if let Ok(default_dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                devices.push(default_dev);
             }
-            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
-                continue;
-            };
-            let pid = ctrl2.GetProcessId().unwrap_or(0);
-            if pid == 0 {
-                continue;
-            }
+        }
 
-            if !snapshot.pids.contains(&pid) {
-                snapshot.pids.push(pid);
-                if let Some(audio_path) = get_process_exe_path(pid) {
-                    snapshot.exe_paths_lower.insert(audio_path.to_lowercase());
+        for device in devices {
+            let manager: IAudioSessionManager2 = match device.Activate(CLSCTX_ALL, None) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let session_enum = match manager.GetSessionEnumerator() {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let count = match session_enum.GetCount() {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+
+            for i in 0..count {
+                let Ok(ctrl) = session_enum.GetSession(i) else {
+                    continue;
+                };
+                let Ok(state) = ctrl.GetState() else {
+                    continue;
+                };
+                if state != AudioSessionStateActive {
+                    continue;
+                }
+                let Ok(meter) = ctrl.cast::<IAudioMeterInformation>() else {
+                    continue;
+                };
+                let peak = meter.GetPeakValue().unwrap_or(0.0);
+                if peak <= PEAK_THRESHOLD {
+                    continue;
+                }
+                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                let pid = ctrl2.GetProcessId().unwrap_or(0);
+                if pid == 0 {
+                    continue;
+                }
+
+                if !snapshot.pids.contains(&pid) {
+                    snapshot.pids.push(pid);
+                    if let Some(audio_path) = get_process_exe_path(pid) {
+                        snapshot.exe_paths_lower.insert(audio_path.to_lowercase());
+                    }
                 }
             }
         }
@@ -231,6 +248,10 @@ pub struct ActiveAudioSnapshot;
 
 #[cfg(not(windows))]
 impl ActiveAudioSnapshot {
+    pub fn active_pids(&self) -> &[u32] {
+        &[]
+    }
+
     pub fn matches_process(&mut self, _fg_pid: u32, _fg_exe_path: Option<&str>) -> bool {
         false
     }

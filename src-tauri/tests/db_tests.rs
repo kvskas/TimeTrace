@@ -611,9 +611,11 @@ fn test_plugin_template_bundle_storage_and_security() {
 
     // Initially no templates installed and no plugins
     let tpls = plugins::list_builtin_templates(&dir);
-    assert_eq!(tpls.len(), 1);
+    assert_eq!(tpls.len(), 2);
     assert_eq!(tpls[0].id, "game-stats");
     assert!(!tpls[0].installed);
+    assert_eq!(tpls[1].id, "music-stats");
+    assert!(!tpls[1].installed);
     let enabled = std::collections::HashSet::new();
     assert!(plugins::list_plugins(&dir, &enabled).unwrap().is_empty());
 
@@ -699,6 +701,308 @@ fn test_plugin_template_bundle_storage_and_security() {
     assert!(plugins::validate_plugin_id("BadCase").is_err());
     assert!(plugins::get_plugin_storage(&dir, "../evil").is_err());
     assert!(plugins::set_plugin_storage(&dir, "BadCase", &sample).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_audio_segments_crud_clipping_and_ignored() {
+    let dir = temp_db_dir("audio_segments");
+    let db = Database::open(dir.clone()).unwrap();
+
+    let (music_id, _) = db
+        .upsert_app("cloudmusic.exe", "cloudmusic.exe", "网易云音乐", None, None, 1000)
+        .unwrap();
+    let (other_id, _) = db
+        .upsert_app("game.exe", "game.exe", "游戏", None, None, 1000)
+        .unwrap();
+
+    let s1 = db.insert_audio_segment(music_id, 900, 1200).unwrap();
+    db.update_audio_segment_end(s1, 1300).unwrap();
+    let s2 = db.insert_audio_segment(other_id, 1100, 1400).unwrap();
+
+    // Clip to [1000, 1250)
+    let clipped = db
+        .query_audio_segments_lightweight(Some(1000), Some(1250), None)
+        .unwrap();
+    assert_eq!(clipped.len(), 2);
+    assert_eq!(clipped[0].app_id, music_id);
+    assert_eq!(clipped[0].start_ts, 1000);
+    assert_eq!(clipped[0].end_ts, 1250);
+    assert_eq!(clipped[0].duration_seconds, 250);
+    assert_eq!(clipped[1].app_id, other_id);
+    assert_eq!(clipped[1].duration_seconds, 150);
+
+    // Filter by app_ids
+    let only_music = db
+        .query_audio_segments_lightweight(None, None, Some(&[music_id]))
+        .unwrap();
+    assert_eq!(only_music.len(), 1);
+    assert_eq!(only_music[0].duration_seconds, 400);
+
+    // Empty app_ids returns empty
+    assert!(db
+        .query_audio_segments_lightweight(None, None, Some(&[]))
+        .unwrap()
+        .is_empty());
+
+    // Ignoring an app hides its audio segments
+    db.set_app_ignored(other_id, true).unwrap();
+    let visible = db.query_audio_segments_lightweight(None, None, None).unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].app_id, music_id);
+
+    // Delete works
+    db.delete_audio_segment(s1).unwrap();
+    assert!(db
+        .query_audio_segments_lightweight(None, None, None)
+        .unwrap()
+        .is_empty());
+    db.delete_audio_segment(s2).unwrap();
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_media_plays_and_tracked_keys() {
+    let dir = temp_db_dir("media_plays");
+    let db = Database::open(dir.clone()).unwrap();
+
+    let (music_id, _) = db
+        .upsert_app("spotify.exe", "spotify.exe", "Spotify", None, None, 1000)
+        .unwrap();
+    let (ignored_id, _) = db
+        .upsert_app("oldplayer.exe", "oldplayer.exe", "Old", None, None, 1000)
+        .unwrap();
+
+    let saved = db
+        .set_media_tracked_app_keys(&[
+            "  Spotify.EXE ".to_string(),
+            "cloudmusic.exe".to_string(),
+            "spotify.exe".to_string(),
+            "".to_string(),
+        ])
+        .unwrap();
+    assert_eq!(saved, vec!["cloudmusic.exe", "spotify.exe"]);
+    let loaded = db.get_media_tracked_app_keys().unwrap();
+    assert!(loaded.contains("spotify.exe"));
+    assert!(loaded.contains("cloudmusic.exe"));
+    assert_eq!(loaded.len(), 2);
+
+    let p1 = db
+        .insert_media_play(
+            Some(music_id),
+            "Spotify.exe",
+            "Track A",
+            "Artist A",
+            "Album A",
+            None,
+            1000,
+            1060,
+        )
+        .unwrap();
+    // Late cover_hash fill
+    let cover = "0123456789abcdef0123456789abcdef.png";
+    db.update_media_play_end(p1, 1180, Some(cover)).unwrap();
+    // Subsequent update with None keeps existing cover_hash
+    db.update_media_play_end(p1, 1200, None).unwrap();
+
+    db.insert_media_play(
+        Some(ignored_id),
+        "oldplayer.exe",
+        "Hidden Track",
+        "Artist B",
+        "Album B",
+        None,
+        1000,
+        1200,
+    )
+    .unwrap();
+    db.set_app_ignored(ignored_id, true).unwrap();
+
+    let plays = db.query_media_plays(Some(1050), Some(1150), None).unwrap();
+    assert_eq!(plays.len(), 1);
+    assert_eq!(plays[0].title, "Track A");
+    assert_eq!(plays[0].cover_hash.as_deref(), Some(cover));
+    assert_eq!(plays[0].duration_seconds, 100);
+
+    // Filter by app_ids
+    assert_eq!(
+        db.query_media_plays(None, None, Some(&[music_id]))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(db
+        .query_media_plays(None, None, Some(&[ignored_id]))
+            .unwrap()
+            .is_empty());
+
+    let (found_id, found_name, is_ignored) = db.find_app_by_key("SPOTIFY.EXE").unwrap().unwrap();
+    assert_eq!(found_id, music_id);
+    assert_eq!(found_name, "Spotify");
+    assert!(!is_ignored);
+
+    db.delete_media_play(p1).unwrap();
+    assert!(db.query_media_plays(None, None, None).unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_media_covers_storage_and_validation() {
+    use timetrace_lib::media_covers;
+
+    let dir = temp_db_dir("media_covers");
+    let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let jpg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+
+    assert_eq!(
+        media_covers::detect_image_format(&png_bytes),
+        Some(("png", "image/png"))
+    );
+    assert_eq!(
+        media_covers::detect_image_format(&jpg_bytes),
+        Some(("jpg", "image/jpeg"))
+    );
+    assert_eq!(media_covers::detect_image_format(b"not-an-image"), None);
+
+    let key1 = media_covers::save_cover_bytes(&dir, &png_bytes)
+        .unwrap()
+        .unwrap();
+    let key2 = media_covers::save_cover_bytes(&dir, &png_bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(key1, key2);
+    assert!(media_covers::validate_cover_key(&key1));
+
+    let jpg_key = media_covers::save_cover_bytes(&dir, &jpg_bytes)
+        .unwrap()
+        .unwrap();
+    assert!(jpg_key.ends_with(".jpg"));
+    assert_eq!(
+        media_covers::save_cover_bytes(&dir, b"bad").unwrap(),
+        None
+    );
+
+    // Path traversal keys must be rejected
+    assert!(!media_covers::validate_cover_key("../secret.png"));
+    assert!(!media_covers::validate_cover_key("ABCD.png"));
+    assert!(!media_covers::validate_cover_key("0123456789abcdef0123456789abcdef.svg"));
+
+    let map = media_covers::load_covers_as_data_urls(
+        &dir,
+        &[key1.clone(), jpg_key.clone(), "../evil.png".to_string(), key1.clone()],
+    );
+    assert_eq!(map.len(), 2);
+    assert!(map[&key1].starts_with("data:image/png;base64,"));
+    assert!(map[&jpg_key].starts_with("data:image/jpeg;base64,"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_smtc_source_matching() {
+    use std::collections::HashSet;
+    use timetrace_lib::tracker::media::match_smtc_source_to_allowed;
+
+    let empty = HashSet::new();
+    assert_eq!(
+        match_smtc_source_to_allowed("Spotify.exe", &empty, &["spotify.exe".to_string()]),
+        None
+    );
+
+    let mut allowed = HashSet::new();
+    allowed.insert("spotify.exe".to_string());
+    allowed.insert("cloudmusic.exe".to_string());
+    allowed.insert("uwp:appleinc.applemusicwin_nzyj5cx40ttqa".to_string());
+
+    // Exact UWP family match
+    assert_eq!(
+        match_smtc_source_to_allowed(
+            "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
+            &allowed,
+            &[]
+        ),
+        Some("uwp:appleinc.applemusicwin_nzyj5cx40ttqa".to_string())
+    );
+
+    // Win32 exe path match
+    assert_eq!(
+        match_smtc_source_to_allowed(
+            r"C:\Program Files\Netease\CloudMusic\cloudmusic.exe",
+            &allowed,
+            &[]
+        ),
+        Some("cloudmusic.exe".to_string())
+    );
+
+    // Alias / Electron AUMID match
+    assert_eq!(
+        match_smtc_source_to_allowed("com.netease.cloudmusic", &allowed, &[]),
+        Some("cloudmusic.exe".to_string())
+    );
+
+    // Known browser must NOT fall back to single active music player
+    assert_eq!(
+        match_smtc_source_to_allowed("Chrome", &allowed, &["spotify.exe".to_string()]),
+        None
+    );
+    assert_eq!(
+        match_smtc_source_to_allowed("msedge.exe", &allowed, &["spotify.exe".to_string()]),
+        None
+    );
+
+    // Unknown desktop AUMID may fall back when exactly 1 allowed player is outputting audio
+    assert_eq!(
+        match_smtc_source_to_allowed(
+            "SomeGenericDesktopPlayer",
+            &allowed,
+            &["spotify.exe".to_string()]
+        ),
+        Some("spotify.exe".to_string())
+    );
+    // Ambiguous (2 allowed players outputting audio) -> None
+    assert_eq!(
+        match_smtc_source_to_allowed(
+            "SomeGenericDesktopPlayer",
+            &allowed,
+            &["spotify.exe".to_string(), "cloudmusic.exe".to_string()]
+        ),
+        None
+    );
+}
+
+#[test]
+fn test_music_stats_plugin_template_and_capabilities() {
+    use std::collections::HashSet;
+    use timetrace_lib::plugins;
+
+    let dir = temp_db_dir("music_plugin");
+    let templates = plugins::list_builtin_templates(&dir);
+    assert!(templates.iter().any(|t| t.id == "music-stats" && !t.installed));
+
+    let installed = plugins::install_builtin_template(&dir, "music-stats", false).unwrap();
+    assert_eq!(installed.id, "music-stats");
+    assert!(installed.permissions.contains(&"audio:read".to_string()));
+    assert!(installed.permissions.contains(&"media:read".to_string()));
+    assert!(!installed.has_network_permission);
+
+    let bundle = plugins::load_plugin_bundle(&dir, "music-stats").unwrap();
+    assert!(bundle.html.contains("音乐时间统计"));
+    assert!(bundle.permissions.contains(&"audio:read".to_string()));
+    assert!(bundle.permissions.contains(&"media:read".to_string()));
+
+    let mut enabled = HashSet::new();
+    assert_eq!(
+        plugins::compute_enabled_plugin_capabilities(&dir, &enabled),
+        (false, false)
+    );
+    enabled.insert("music-stats".to_string());
+    assert_eq!(
+        plugins::compute_enabled_plugin_capabilities(&dir, &enabled),
+        (true, true)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

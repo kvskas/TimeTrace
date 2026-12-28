@@ -5,6 +5,8 @@ import {
   Flame,
   Folder,
   Gamepad2,
+  Headphones,
+  Music,
   PieChart,
   Puzzle,
   Sparkles,
@@ -20,6 +22,10 @@ export function PluginIcon({ name, className = "h-4.5 w-4.5" }: PluginIconProps)
   switch (name.toLowerCase()) {
     case "gamepad":
       return <Gamepad2 className={className} />;
+    case "music":
+      return <Music className={className} />;
+    case "headphones":
+      return <Headphones className={className} />;
     case "bar-chart":
       return <BarChart3 className={className} />;
     case "pie-chart":

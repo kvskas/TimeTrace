@@ -2,6 +2,7 @@ mod autostart;
 mod bootstrap;
 mod commands;
 pub mod db;
+pub mod media_covers;
 pub mod models;
 pub mod patina_import;
 pub mod plugins;
@@ -61,6 +62,7 @@ pub fn run() {
         Arc::clone(&db),
         initial_settings.idle_threshold_minutes,
     ));
+    commands::sync_plugin_tracking_state(&db, &tracker);
 
     let tracker_for_exit = Arc::clone(&tracker);
     let show_tray_initial = initial_settings.show_tray_icon;
@@ -191,6 +193,12 @@ pub fn run() {
             commands::get_plugin_storage,
             commands::set_plugin_storage,
             commands::query_plugin_segments,
+            commands::query_plugin_audio_segments,
+            commands::get_plugin_now_playing,
+            commands::query_plugin_media_plays,
+            commands::get_plugin_media_covers,
+            commands::get_plugin_media_tracked_apps,
+            commands::set_plugin_media_tracked_apps,
             commands::open_plugins_dir,
             commands::quit_app,
         ])

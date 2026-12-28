@@ -54,6 +54,30 @@ const SYSTEM_SHELL_EXES: &[&str] = &[
     "consent.exe",
 ];
 
+/// Background system processes that should never be logged as audio apps.
+const AUDIO_IGNORED_EXES: &[&str] = &[
+    "audiodg.exe",
+    "svchost.exe",
+    "explorer.exe",
+    "runtimebroker.exe",
+    "sihost.exe",
+    "dwm.exe",
+    "csrss.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+];
+
+#[derive(Debug, Clone)]
+pub struct ProcessAppInfo {
+    pub pid: u32,
+    pub app_key: String,
+    pub exe_name: String,
+    pub display_name: String,
+    pub exe_path: Option<String>,
+    pub icon_base64: Option<String>,
+}
+
 /// Desktop / taskbar window classes that indicate idle desktop shell focus.
 const DESKTOP_WINDOW_CLASSES: &[&str] = &[
     "Progman",
@@ -726,6 +750,52 @@ unsafe fn hicon_to_png_data_url(hicon: HICON) -> Option<String> {
         let _ = DeleteObject(info.hbmMask);
     }
     result
+}
+
+/// Resolve a running PID into normalized app identity for background audio tracking.
+/// Excludes system shell and core audio host processes (e.g., `audiodg.exe`, `svchost.exe`).
+#[cfg(windows)]
+pub fn resolve_process_app_info(pid: u32) -> Option<ProcessAppInfo> {
+    if pid <= 4 {
+        return None;
+    }
+    let exe_path = get_process_exe_path(pid)?;
+    let exe_name = Path::new(&exe_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let exe_lower = exe_name.to_lowercase();
+    if exe_lower.is_empty()
+        || SYSTEM_SHELL_EXES.contains(&exe_lower.as_str())
+        || AUDIO_IGNORED_EXES.contains(&exe_lower.as_str())
+    {
+        return None;
+    }
+
+    let uwp_family = get_uwp_package_family_name(pid);
+    let app_key = if let Some(ref family) = uwp_family {
+        format!("uwp:{}", family.to_lowercase())
+    } else {
+        exe_lower
+    };
+
+    let display_name = get_cached_display_name(&app_key, &exe_path, &exe_name);
+    let icon_base64 = get_cached_icon_base64(&app_key, &exe_path);
+
+    Some(ProcessAppInfo {
+        pid,
+        app_key,
+        exe_name,
+        display_name,
+        exe_path: Some(exe_path),
+        icon_base64,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn resolve_process_app_info(_pid: u32) -> Option<ProcessAppInfo> {
+    None
 }
 
 /// Inspect a local executable path and extract `(app_key, exe_name, display_name, icon_base64)`.

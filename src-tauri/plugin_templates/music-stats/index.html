@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>音乐时间统计</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="page">
+    <!-- Top Header -->
+    <header class="top-bar">
+      <div class="title-group">
+        <div class="title-row">
+          <h1 class="page-title">音乐时间统计</h1>
+          <span class="badge-pill" id="range-badge">全部历史</span>
+        </div>
+        <p class="page-subtitle" id="pool-summary">正在读取本地音频与曲目数据…</p>
+      </div>
+      <div class="controls-row">
+        <div class="segmented" id="view-mode-toggle" role="tablist" aria-label="统计视角">
+          <button type="button" data-view="music" class="seg-btn active">音乐播放器</button>
+          <button type="button" data-view="all" class="seg-btn">全部发声应用</button>
+        </div>
+        <div class="segmented" id="range-pills" role="tablist" aria-label="时间范围">
+          <button type="button" data-range="all" class="seg-btn active">全部历史</button>
+          <button type="button" data-range="year" class="seg-btn">今年</button>
+          <button type="button" data-range="month" class="seg-btn">本月</button>
+          <button type="button" data-range="week" class="seg-btn">本周</button>
+          <button type="button" data-range="day" class="seg-btn">今日</button>
+          <button type="button" data-range="custom" class="seg-btn">自定义</button>
+        </div>
+        <div class="custom-dates hidden" id="custom-dates">
+          <input type="date" id="custom-start" class="date-input" />
+          <span class="date-sep">~</span>
+          <input type="date" id="custom-end" class="date-input" />
+        </div>
+        <button type="button" id="btn-refresh" class="btn btn-secondary" title="刷新统计">
+          刷新
+        </button>
+        <button type="button" id="btn-settings" class="btn btn-primary">
+          音乐池与设置
+        </button>
+      </div>
+    </header>
+
+    <!-- Now Playing Card -->
+    <section class="now-playing-card" id="now-playing-card">
+      <div class="np-left">
+        <div class="np-cover" id="np-cover">
+          <div class="disc-placeholder">♪</div>
+        </div>
+        <div class="np-info">
+          <div class="np-status-row">
+            <span class="np-dot" id="np-dot"></span>
+            <span class="np-status-label" id="np-status-label">当前未检测到音乐池播放</span>
+            <span class="np-app-badge hidden" id="np-app-badge"></span>
+          </div>
+          <div class="np-title" id="np-title">等待音乐播放器发声…</div>
+          <div class="np-meta" id="np-meta">仅读取「音乐池」中已勾选应用的 SMTC 曲目与封面，播放满 10 秒自动归档。</div>
+        </div>
+      </div>
+      <div class="np-right">
+        <div class="np-eq hidden" id="np-eq" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <span class="np-elapsed hidden" id="np-elapsed">00:00</span>
+      </div>
+    </section>
+
+    <!-- Active Filter Banner -->
+    <div class="filter-banner hidden" id="filter-banner">
+      <span id="filter-banner-text"></span>
+      <button type="button" id="btn-clear-filter" class="btn-link">清除筛选</button>
+    </div>
+
+    <!-- Empty State -->
+    <section class="empty-card hidden" id="empty-state">
+      <div class="empty-icon">🎧</div>
+      <h2 class="empty-title" id="empty-title">还没有可统计的音频播放记录</h2>
+      <p class="empty-desc" id="empty-desc">
+        本插件已启用按需后台 WASAPI 采集。开始播放音乐或点击「音乐池与设置」配置播放器范围后，数据将自动累积。
+      </p>
+      <button type="button" id="btn-empty-settings" class="btn btn-primary">
+        配置音乐池
+      </button>
+    </section>
+
+    <!-- Main Dashboard -->
+    <div id="dashboard" class="dashboard hidden">
+      <!-- KPI Row -->
+      <section class="kpi-grid">
+        <div class="card kpi-card">
+          <div class="kpi-label" id="kpi-total-label">总听歌时长</div>
+          <div class="kpi-value" id="kpi-total-time">0 秒</div>
+          <div class="kpi-sub" id="kpi-total-sub">已对并发音轨去重合并</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">活跃应用</div>
+          <div class="kpi-value" id="kpi-app-count">0 个</div>
+          <div class="kpi-sub" id="kpi-session-sub">共 0 次播放会话</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">最长连续听歌</div>
+          <div class="kpi-value" id="kpi-streak">0 天</div>
+          <div class="kpi-sub" id="kpi-active-days-sub">累计活跃 0 天</div>
+        </div>
+        <div class="card kpi-card">
+          <div class="kpi-label">单次最长连听</div>
+          <div class="kpi-value" id="kpi-longest-session">0 秒</div>
+          <div class="kpi-sub" id="kpi-longest-sub">暂无记录</div>
+        </div>
+      </section>
+
+      <!-- Pie + Leaderboard -->
+      <section class="main-grid">
+        <div class="card chart-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">播放时长占比</h2>
+              <p class="card-hint">点击扇区可筛选右侧排行与时段分布</p>
+            </div>
+            <div class="segmented segmented-sm" id="pie-mode-toggle">
+              <button type="button" data-mode="app" class="seg-btn active">按应用</button>
+              <button type="button" data-mode="tag" class="seg-btn">按标签</button>
+            </div>
+          </div>
+          <div id="pie-chart" class="chart-box chart-pie"></div>
+        </div>
+
+        <div class="card list-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title" id="rank-title">播放器时长排行榜</h2>
+              <p class="card-hint">点击任意应用查看本地标签与历史会话</p>
+            </div>
+            <span class="muted-count" id="rank-count">0 个</span>
+          </div>
+          <div id="leaderboard" class="leaderboard"></div>
+        </div>
+      </section>
+
+      <!-- Album Wall / Tracks / Artists / Recent Plays -->
+      <section class="card media-section">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">曲目与专辑记录</h2>
+            <p class="card-hint" id="media-hint">来自音乐池应用的 SMTC 本地记录（播放满 10 秒归档）</p>
+          </div>
+          <div class="segmented segmented-sm" id="media-tab-toggle">
+            <button type="button" data-mtab="albums" class="seg-btn active">专辑封面墙</button>
+            <button type="button" data-mtab="tracks" class="seg-btn">热门歌曲</button>
+            <button type="button" data-mtab="artists" class="seg-btn">常听歌手</button>
+            <button type="button" data-mtab="recent" class="seg-btn">近期记录</button>
+          </div>
+        </div>
+        <div id="album-filter-bar" class="album-filter-bar hidden">
+          <span id="album-filter-text"></span>
+          <button type="button" id="btn-clear-album-filter" class="btn-link">显示全部专辑</button>
+        </div>
+        <div id="media-content" class="media-content"></div>
+      </section>
+
+      <!-- Accompanying Foreground Activity Analysis -->
+      <section class="card chart-card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">听歌伴随前台活动</h2>
+            <p class="card-hint">音频并集区间与同期前台记录的交集统计，未覆盖时间计入「息屏 / 桌面纯听」</p>
+          </div>
+          <span class="chronotype-badge" id="activity-badge">暂无伴随数据</span>
+        </div>
+        <div class="activity-grid">
+          <div class="activity-col">
+            <div class="sub-section-title">前台分类占比</div>
+            <div id="activity-categories" class="activity-list"></div>
+          </div>
+          <div class="activity-col">
+            <div class="sub-section-title">Top 伴随前台应用</div>
+            <div id="activity-apps" class="activity-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 24-Hour & Daily Trend Charts -->
+      <section class="charts-row">
+        <div class="card chart-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">24 小时听歌时段分布</h2>
+              <p class="card-hint">统计 00:00–23:59 各时段的实际音频时长</p>
+            </div>
+            <span class="chronotype-badge" id="chronotype-badge">暂无作息特征</span>
+          </div>
+          <div id="hour-chart" class="chart-box chart-hour"></div>
+        </div>
+
+        <div class="card chart-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">每日听歌时长趋势</h2>
+              <p class="card-hint">按自然日汇总所选范围内的播放时长变化</p>
+            </div>
+            <span class="muted-count" id="trend-count">0 天</span>
+          </div>
+          <div id="trend-chart" class="chart-box chart-hour"></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Single App Detail Drawer -->
+  <div class="backdrop hidden" id="drawer-backdrop"></div>
+  <aside class="drawer hidden" id="app-drawer" aria-label="应用详情">
+    <div class="drawer-head">
+      <div class="drawer-title-wrap">
+        <div id="drawer-icon" class="app-icon app-icon-lg"></div>
+        <div>
+          <h2 id="drawer-name" class="drawer-name">应用名称</h2>
+          <div class="drawer-meta">
+            <span id="drawer-cat-badge" class="cat-badge">分类</span>
+            <span id="drawer-exe" class="drawer-exe"></span>
+          </div>
+        </div>
+      </div>
+      <button type="button" id="btn-close-drawer" class="icon-btn" aria-label="关闭">✕</button>
+    </div>
+
+    <div class="drawer-body">
+      <div class="drawer-section">
+        <div class="section-label">本地标签</div>
+        <div id="drawer-tags" class="tag-picker"></div>
+        <div class="inline-add-row">
+          <input type="text" id="drawer-new-tag" class="text-input" placeholder="新增标签并打上…" maxlength="20" />
+          <button type="button" id="btn-drawer-add-tag" class="btn btn-secondary btn-sm">添加</button>
+        </div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-label">统计摘要（当前时间范围）</div>
+        <div class="stat-grid-6" id="drawer-stats"></div>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-label">近期播放会话（最多展示 30 次）</div>
+        <div class="table-wrap">
+          <table class="session-table">
+            <thead>
+              <tr>
+                <th>日期</th>
+                <th>时段</th>
+                <th>实际时长</th>
+                <th>片段</th>
+              </tr>
+            </thead>
+            <tbody id="drawer-sessions"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Music Pool & Settings Modal -->
+  <div class="backdrop hidden" id="modal-backdrop"></div>
+  <div class="modal hidden" id="settings-modal" role="dialog" aria-modal="true" aria-label="音乐池与设置">
+    <div class="modal-head">
+      <h2 class="modal-title">音乐池与设置</h2>
+      <button type="button" id="btn-close-modal" class="icon-btn" aria-label="关闭">✕</button>
+    </div>
+
+    <div class="modal-tabs">
+      <button type="button" data-tab="pool" class="tab-btn active">音乐池（同时作为 SMTC 白名单）</button>
+      <button type="button" data-tab="rules" class="tab-btn">标签与会话规则</button>
+    </div>
+
+    <div class="modal-body">
+      <div id="tab-pool">
+        <div class="modal-section">
+          <div class="section-label">1. 自动计入以下主程序分类</div>
+          <p class="section-desc">修改仅保存在本插件内，不会改变 TimeTrace 原有的应用分类。</p>
+          <div id="category-checks" class="cat-check-grid"></div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-head-row">
+            <div>
+              <div class="section-label">2. 按单个应用手动追加或排除</div>
+              <p class="section-desc">只有最终属于音乐池的应用才会被读取 SMTC 歌曲名、专辑名与封面图。</p>
+            </div>
+            <input type="search" id="app-search" class="text-input search-input" placeholder="搜索应用名 / 进程…" />
+          </div>
+          <div id="app-pool-list" class="app-pool-list"></div>
+        </div>
+      </div>
+
+      <div id="tab-rules" class="hidden">
+        <div class="modal-section">
+          <div class="section-label">会话合并阈值</div>
+          <p class="section-desc">
+            同一应用相邻音频记录间隔不超过该阈值时，自动合并为一次连续听歌会话。累计时长仍严格只计算实际发声秒数。
+          </p>
+          <div class="gap-row">
+            <input type="range" id="merge-gap-range" min="0" max="60" step="1" value="10" />
+            <input type="number" id="merge-gap-number" class="text-input number-input" min="0" max="60" value="10" />
+            <span class="gap-unit">分钟</span>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-label">自定义本地标签库</div>
+          <p class="section-desc">创建好标签后，在应用详情抽屉中打标签，即可在饼图中切换「按标签」查看分布。</p>
+          <div class="inline-add-row">
+            <input type="text" id="new-tag-input" class="text-input" placeholder="输入新标签名，例如：无损、助眠…" maxlength="20" />
+            <button type="button" id="btn-add-tag" class="btn btn-secondary">新增标签</button>
+          </div>
+          <div id="tag-library-list" class="tag-lib-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-foot">
+      <span class="modal-foot-hint">保存后会同步更新宿主 SMTC 曲目采集白名单</span>
+      <div class="modal-foot-actions">
+        <button type="button" id="btn-cancel-modal" class="btn btn-secondary">取消</button>
+        <button type="button" id="btn-save-modal" class="btn btn-primary">保存并刷新</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="./main.js"></script>
+</body>
+</html>
