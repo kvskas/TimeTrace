@@ -49,6 +49,7 @@ pub fn run() {
     let data_dir = bootstrap::resolve_data_dir().expect("Failed to resolve TimeTrace data directory");
     let db = Arc::new(Database::open(data_dir).expect("Failed to initialize TimeTrace database"));
     let _ = db.maybe_run_scheduled_media_cleanup(chrono::Utc::now().timestamp(), None);
+    let _ = db.maybe_run_scheduled_backup(chrono::Utc::now().timestamp());
     let initial_settings = db
         .get_settings(autostart::is_autostart_enabled())
         .unwrap_or(models::AppSettings {
@@ -184,6 +185,13 @@ pub fn run() {
             commands::migrate_data_dir,
             commands::export_sqlite_backup,
             commands::export_csv,
+            commands::get_backup_settings,
+            commands::update_backup_settings,
+            commands::list_backups,
+            commands::create_backup_now,
+            commands::delete_backup,
+            commands::restore_backup,
+            commands::open_backups_dir,
             commands::preview_patina_import,
             commands::execute_patina_import,
             commands::list_plugins,

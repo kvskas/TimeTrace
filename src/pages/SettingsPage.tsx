@@ -6,6 +6,7 @@ import {
   EyeOff,
   FolderOpen,
   FolderSync,
+  History,
   Monitor,
   Moon,
   Pause,
@@ -13,6 +14,9 @@ import {
   Plus,
   Power,
   RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldCheck,
   Sun,
   Trash2,
   Upload,
@@ -23,6 +27,9 @@ import { AppIcon } from "../components/AppIcon";
 import type {
   AppInfo,
   AppSettings,
+  BackupFileInfo,
+  BackupKind,
+  BackupSettings,
   DeleteRangePreset,
   DeleteRangePreview,
   MigrateMode,
@@ -46,9 +53,48 @@ interface SettingsPageProps {
   status: TrackingStatus | null;
   onSettingsChange: (next: AppSettings) => void;
   onStatusChange: (next: TrackingStatus) => void;
+  onDataReloaded: () => Promise<void>;
   deletePreset: DeleteRangePreset | null;
   onClearDeletePreset: () => void;
   onNotify: (msg: string, type?: "info" | "error") => void;
+}
+
+const BACKUP_KIND_META: Record<
+  BackupKind,
+  { label: string; badgeClass: string }
+> = {
+  scheduled: {
+    label: "定时备份",
+    badgeClass:
+      "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800/70",
+  },
+  pre_upgrade: {
+    label: "更新前备份",
+    badgeClass:
+      "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70",
+  },
+  manual: {
+    label: "手动备份",
+    badgeClass:
+      "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70",
+  },
+  pre_restore: {
+    label: "恢复前保护",
+    badgeClass:
+      "bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/70",
+  },
+};
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx += 1;
+  }
+  return unitIdx === 0 ? `${Math.round(value)} B` : `${value.toFixed(1)} ${units[unitIdx]}`;
 }
 
 export function SettingsPage({
@@ -56,6 +102,7 @@ export function SettingsPage({
   status,
   onSettingsChange,
   onStatusChange,
+  onDataReloaded,
   deletePreset,
   onClearDeletePreset,
   onNotify,
@@ -100,6 +147,21 @@ export function SettingsPage({
   const [patinaImporting, setPatinaImporting] = useState(false);
   const [patinaResult, setPatinaResult] = useState<PatinaImportResult | null>(null);
 
+  // Automated backups & snapshots
+  const [backupSettings, setBackupSettings] = useState<BackupSettings | null>(null);
+  const [backups, setBackups] = useState<BackupFileInfo[]>([]);
+  const [loadingBackups, setLoadingBackups] = useState(false);
+  const [autoBackupEnabled, setAutoBackupEnabled] = useState(true);
+  const [backupIntervalDays, setBackupIntervalDays] = useState(1);
+  const [backupRetentionDays, setBackupRetentionDays] = useState(14);
+  const [preUpgradeBackupEnabled, setPreUpgradeBackupEnabled] = useState(true);
+  const [savingBackupSettings, setSavingBackupSettings] = useState(false);
+  const [creatingBackup, setCreatingBackup] = useState(false);
+  const [deletingBackupName, setDeletingBackupName] = useState<string | null>(null);
+  const [confirmDeleteBackupName, setConfirmDeleteBackupName] = useState<string | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<BackupFileInfo | null>(null);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+
   // Quit confirm
   const [confirmQuit, setConfirmQuit] = useState(false);
 
@@ -121,9 +183,30 @@ export function SettingsPage({
     }
   }, [onNotify]);
 
+  const loadBackups = useCallback(async () => {
+    setLoadingBackups(true);
+    try {
+      const [bs, list] = await Promise.all([
+        api.getBackupSettings(),
+        api.listBackups(),
+      ]);
+      setBackupSettings(bs);
+      setAutoBackupEnabled(bs.autoBackupEnabled);
+      setBackupIntervalDays(bs.intervalDays);
+      setBackupRetentionDays(bs.retentionDays);
+      setPreUpgradeBackupEnabled(bs.preUpgradeBackupEnabled);
+      setBackups(list);
+    } catch (e) {
+      onNotify(`加载备份信息失败: ${String(e)}`, "error");
+    } finally {
+      setLoadingBackups(false);
+    }
+  }, [onNotify]);
+
   useEffect(() => {
     void loadApps();
-  }, [loadApps]);
+    void loadBackups();
+  }, [loadApps, loadBackups]);
 
   // Apply delete preset from TimelinePage
   useEffect(() => {
@@ -325,14 +408,98 @@ export function SettingsPage({
     try {
       const newDir = await api.migrateDataDir(migrateCheck.targetDir, mode);
       setMigrateCheck(null);
-      const refreshed = await api.getSettings();
-      onSettingsChange({ ...refreshed, dataDir: newDir });
-      await loadApps();
+      await onDataReloaded();
+      onSettingsChange({ ...(settings ?? (await api.getSettings())), dataDir: newDir });
+      await Promise.all([loadApps(), loadBackups()]);
       onNotify(`数据目录已切换至：${newDir}`);
     } catch (e) {
       onNotify(`数据迁移失败: ${String(e)}`, "error");
     } finally {
       setMigrating(false);
+    }
+  };
+
+  const totalBackupBytes = useMemo(
+    () => backups.reduce((sum, item) => sum + item.sizeBytes, 0),
+    [backups]
+  );
+
+  // Automated backups & snapshots
+  const handleSaveBackupSettings = async () => {
+    const interval = Math.max(1, Math.min(30, Math.round(backupIntervalDays || 1)));
+    const retention = Math.max(1, Math.min(365, Math.round(backupRetentionDays || 14)));
+    setBackupIntervalDays(interval);
+    setBackupRetentionDays(retention);
+    setSavingBackupSettings(true);
+    try {
+      const updated = await api.updateBackupSettings({
+        autoBackupEnabled,
+        intervalDays: interval,
+        retentionDays: retention,
+        preUpgradeBackupEnabled,
+      });
+      setBackupSettings(updated);
+      onNotify(
+        updated.autoBackupEnabled
+          ? `备份策略已保存：每 ${updated.intervalDays} 天备份一次，保留 ${updated.retentionDays} 天`
+          : "备份策略已保存（已暂停定时自动备份）"
+      );
+    } catch (e) {
+      onNotify(`保存备份策略失败: ${String(e)}`, "error");
+    } finally {
+      setSavingBackupSettings(false);
+    }
+  };
+
+  const handleCreateBackupNow = async () => {
+    setCreatingBackup(true);
+    try {
+      const info = await api.createBackupNow();
+      await loadBackups();
+      onNotify(`已创建手动备份快照：${info.fileName}`);
+    } catch (e) {
+      onNotify(`创建备份快照失败: ${String(e)}`, "error");
+    } finally {
+      setCreatingBackup(false);
+    }
+  };
+
+  const handleOpenBackupsDir = async () => {
+    try {
+      await api.openBackupsDir();
+    } catch (e) {
+      onNotify(`打开备份目录失败: ${String(e)}`, "error");
+    }
+  };
+
+  const handleDeleteBackup = async (fileName: string) => {
+    setDeletingBackupName(fileName);
+    try {
+      await api.deleteBackup(fileName);
+      setConfirmDeleteBackupName(null);
+      await loadBackups();
+      onNotify(`已删除备份快照：${fileName}`);
+    } catch (e) {
+      onNotify(`删除备份失败: ${String(e)}`, "error");
+    } finally {
+      setDeletingBackupName(null);
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!restoreTarget) return;
+    setRestoringBackup(true);
+    try {
+      const res = await api.restoreBackup(restoreTarget.fileName);
+      setRestoreTarget(null);
+      await Promise.all([onDataReloaded(), loadApps(), loadBackups()]);
+      onNotify(
+        `已恢复备份 ${res.restoredFileName}，原数据已自动保存为 ${res.safetyBackupFileName}`
+      );
+    } catch (e) {
+      onNotify(`恢复备份失败: ${String(e)}`, "error");
+    } finally {
+      setRestoringBackup(false);
     }
   };
 
@@ -920,6 +1087,218 @@ export function SettingsPage({
             </div>
           </div>
 
+          {/* Automated Backups & Snapshot Manager */}
+          <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-200">
+                  <History className="h-4 w-4 text-indigo-500" />
+                  自动备份与快照管理
+                </div>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  上次定时备份：
+                  <span className="font-medium text-slate-700 dark:text-slate-200">
+                    {backupSettings?.lastAutoBackupTs
+                      ? formatDateTime(backupSettings.lastAutoBackupTs)
+                      : "尚未执行"}
+                  </span>
+                  {" · "}共 {backups.length} 份快照（{formatBytes(totalBackupBytes)}）
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={creatingBackup}
+                  onClick={() => void handleCreateBackupNow()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {creatingBackup ? "备份中..." : "立即备份"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenBackupsDir()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  打开备份目录
+                </button>
+                <button
+                  type="button"
+                  disabled={loadingBackups}
+                  onClick={() => void loadBackups()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                  title="刷新快照列表"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingBackups ? "animate-spin" : ""}`} />
+                </button>
+              </div>
+            </div>
+
+            {/* Policy Controls */}
+            <div className="mt-4 rounded-xl bg-slate-50 p-3.5 dark:bg-slate-800/50">
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5 text-xs text-slate-700 dark:text-slate-300">
+                <label className="inline-flex items-center gap-2 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={autoBackupEnabled}
+                    onChange={(e) => setAutoBackupEnabled(e.target.checked)}
+                    className="accent-indigo-600"
+                  />
+                  启用定时自动备份
+                </label>
+                <label className="inline-flex items-center gap-2 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={preUpgradeBackupEnabled}
+                    onChange={(e) => setPreUpgradeBackupEnabled(e.target.checked)}
+                    className="accent-indigo-600"
+                  />
+                  版本更新前自动备份
+                </label>
+              </div>
+              <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                版本更新前备份会在新版本首次启动、执行表结构迁移前自动生成旧库快照（独立保留最近 5 份，不受下方保留天数清理影响）。
+              </p>
+
+              <div className="mt-3 flex flex-wrap items-end gap-4">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    备份周期（天）
+                  </label>
+                  <div className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+                    <span>每</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={30}
+                      value={backupIntervalDays}
+                      onChange={(e) => setBackupIntervalDays(Number(e.target.value))}
+                      className="w-16 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-center text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                    <span>天备份一次</span>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    定时备份保留天数
+                  </label>
+                  <div className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+                    <span>保留最近</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={backupRetentionDays}
+                      onChange={(e) => setBackupRetentionDays(Number(e.target.value))}
+                      className="w-20 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-center text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                    <span>天（至少保留最新 1 份）</span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={savingBackupSettings}
+                  onClick={() => void handleSaveBackupSettings()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3.5 py-1.5 text-xs font-medium text-indigo-700 transition hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-800 dark:bg-slate-900 dark:text-indigo-300 dark:hover:bg-indigo-950/50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {savingBackupSettings ? "保存中..." : "保存备份策略"}
+                </button>
+              </div>
+            </div>
+
+            {/* Snapshot List */}
+            <div className="mt-4">
+              {backups.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 px-4 py-6 text-center text-xs text-slate-400 dark:border-slate-800 dark:text-slate-500">
+                  暂无备份快照。可点击上方「立即备份」生成首份快照。
+                </div>
+              ) : (
+                <div className="max-h-72 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {backups.map((item) => {
+                      const meta = BACKUP_KIND_META[item.kind];
+                      const isConfirmingDel = confirmDeleteBackupName === item.fileName;
+                      const isDeleting = deletingBackupName === item.fileName;
+                      return (
+                        <div
+                          key={item.fileName}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 transition hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${meta.badgeClass}`}
+                              >
+                                {meta.label}
+                              </span>
+                              {item.versionTag && (
+                                <span className="inline-flex items-center rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                                  {item.versionTag}
+                                </span>
+                              )}
+                              <span className="truncate font-mono text-xs text-slate-800 dark:text-slate-200">
+                                {item.fileName}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                              {formatDateTime(item.createdTs)} · {formatBytes(item.sizeBytes)}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {isConfirmingDel ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => void handleDeleteBackup(item.fileName)}
+                                  className="rounded-md bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                                >
+                                  {isDeleting ? "删除中..." : "确认删除"}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => setConfirmDeleteBackupName(null)}
+                                  className="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setRestoreTarget(item)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  恢复
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteBackupName(item.fileName)}
+                                  className="inline-flex items-center rounded-md border border-rose-200 bg-white p-1.5 text-rose-600 hover:bg-rose-50 dark:border-rose-900/60 dark:bg-slate-900 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                                  title="删除此备份"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
           {/* SQLite & CSV Export */}
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
@@ -1221,6 +1600,66 @@ export function SettingsPage({
                 className="w-full rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Restore Backup Confirmation Modal */}
+      {restoreTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-500" />
+              <div>
+                <h4 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  确认恢复此备份快照？
+                </h4>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  恢复操作将用选定快照覆盖当前数据库中的全部记录、分类与设置。
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 rounded-xl bg-slate-50 p-3 text-xs dark:bg-slate-800/70">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${BACKUP_KIND_META[restoreTarget.kind].badgeClass}`}
+                >
+                  {BACKUP_KIND_META[restoreTarget.kind].label}
+                </span>
+                {restoreTarget.versionTag && (
+                  <span className="inline-flex items-center rounded-md bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-700 dark:text-slate-200">
+                    {restoreTarget.versionTag}
+                  </span>
+                )}
+              </div>
+              <div className="mt-1.5 break-all font-mono text-xs text-slate-800 dark:text-slate-200">
+                {restoreTarget.fileName}
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                创建时间：{formatDateTime(restoreTarget.createdTs)} · 大小：
+                {formatBytes(restoreTarget.sizeBytes)}
+              </div>
+            </div>
+            <p className="mt-3 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-[11px] leading-relaxed text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/30 dark:text-sky-200">
+              安全提示：在覆盖之前，系统会自动为当前数据库创建一份「恢复前保护」快照，方便随时回退。
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={restoringBackup}
+                onClick={() => setRestoreTarget(null)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={restoringBackup}
+                onClick={() => void handleConfirmRestore()}
+                className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+              >
+                {restoringBackup ? "正在恢复..." : "确认恢复快照"}
               </button>
             </div>
           </div>

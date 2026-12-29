@@ -4,6 +4,8 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AppInfo,
   AppSettings,
+  BackupFileInfo,
+  BackupSettings,
   BuiltinPluginTemplate,
   Category,
   ConflictMode,
@@ -25,6 +27,7 @@ import type {
   PluginMediaPlay,
   PluginSegment,
   ReassignResult,
+  RestoreBackupResult,
   TargetDirCheck,
   TimelineSegment,
   TrackingStatus,
@@ -213,6 +216,34 @@ export const api = {
 
   exportSqliteBackup: (destPath: string) =>
     invoke<void>("export_sqlite_backup", { destPath }),
+
+  // Automated Backups & Snapshots
+  getBackupSettings: () => invoke<BackupSettings>("get_backup_settings"),
+
+  updateBackupSettings: (params: {
+    autoBackupEnabled: boolean;
+    intervalDays: number;
+    retentionDays: number;
+    preUpgradeBackupEnabled: boolean;
+  }) =>
+    invoke<BackupSettings>("update_backup_settings", {
+      autoBackupEnabled: params.autoBackupEnabled,
+      intervalDays: params.intervalDays,
+      retentionDays: params.retentionDays,
+      preUpgradeBackupEnabled: params.preUpgradeBackupEnabled,
+    }),
+
+  listBackups: () => invoke<BackupFileInfo[]>("list_backups"),
+
+  createBackupNow: () => invoke<BackupFileInfo>("create_backup_now"),
+
+  deleteBackup: (fileName: string) =>
+    invoke<void>("delete_backup", { fileName }),
+
+  restoreBackup: (fileName: string) =>
+    invoke<RestoreBackupResult>("restore_backup", { fileName }),
+
+  openBackupsDir: () => invoke<void>("open_backups_dir"),
 
   exportCsv: (destPath: string, startTs?: number | null, endTs?: number | null) =>
     invoke<number>("export_csv", {

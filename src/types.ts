@@ -273,3 +273,28 @@ export interface MediaCleanupResult {
   deletedCovers: number;
   reclaimedBytes: number;
 }
+
+export type BackupKind = "scheduled" | "pre_upgrade" | "manual" | "pre_restore";
+
+export interface BackupSettings {
+  autoBackupEnabled: boolean;
+  intervalDays: number;
+  retentionDays: number;
+  preUpgradeBackupEnabled: boolean;
+  lastAutoBackupTs: number | null;
+  backupsDir: string;
+}
+
+export interface BackupFileInfo {
+  fileName: string;
+  filePath: string;
+  kind: BackupKind;
+  createdTs: number;
+  sizeBytes: number;
+  versionTag: string | null;
+}
+
+export interface RestoreBackupResult {
+  restoredFileName: string;
+  safetyBackupFileName: string;
+}

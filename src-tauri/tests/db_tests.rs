@@ -1161,3 +1161,221 @@ fn test_media_cleanup_single_play_and_orphan_cover_gc() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_scheduled_backup_interval_and_retention() {
+    use chrono::TimeZone;
+    use timetrace_lib::models::BackupKind;
+
+    let dir = temp_db_dir("backup_sched");
+    let db = Database::open_with_version(dir.clone(), "0.1.8").unwrap();
+
+    // Verify default backup settings
+    let defaults = db.get_backup_settings().unwrap();
+    assert!(defaults.auto_backup_enabled);
+    assert_eq!(defaults.interval_days, 1);
+    assert_eq!(defaults.retention_days, 14);
+    assert!(defaults.pre_upgrade_backup_enabled);
+    assert!(defaults.last_auto_backup_ts.is_none());
+
+    // Configure every 3 days, retain 7 days
+    let updated = db.update_backup_settings(true, 3, 7, true).unwrap();
+    assert_eq!(updated.interval_days, 3);
+    assert_eq!(updated.retention_days, 7);
+
+    let (app_id, _) = db
+        .upsert_app("code.exe", "Code.exe", "VS Code", None, None, 1_700_000_000)
+        .unwrap();
+    db.insert_segment(app_id, 1_700_000_000, 1_700_000_600).unwrap();
+
+    let day0 = chrono::Local
+        .with_ymd_and_hms(2026, 12, 1, 10, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp();
+    let day1 = chrono::Local
+        .with_ymd_and_hms(2026, 12, 2, 22, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp();
+    let day3 = chrono::Local
+        .with_ymd_and_hms(2026, 12, 4, 9, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp();
+    let day12 = chrono::Local
+        .with_ymd_and_hms(2026, 12, 13, 12, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp();
+
+    // First run always backs up
+    let b0 = db.maybe_run_scheduled_backup(day0).unwrap().unwrap();
+    assert_eq!(b0.kind, BackupKind::Scheduled);
+    // Same day deduplication
+    assert!(db.maybe_run_scheduled_backup(day0 + 3600).unwrap().is_none());
+    // Within 3-day interval -> skipped
+    assert!(db.maybe_run_scheduled_backup(day1).unwrap().is_none());
+    // Day 3 -> due
+    let b3 = db.maybe_run_scheduled_backup(day3).unwrap().unwrap();
+    assert_eq!(b3.kind, BackupKind::Scheduled);
+
+    // Create a manual backup on day 0 -> must NEVER be pruned by retention
+    let manual = db.create_manual_backup(day0 + 120).unwrap();
+    assert_eq!(manual.kind, BackupKind::Manual);
+
+    // Day 12 -> due, and day0 + day3 scheduled backups are > 7 days old -> pruned while keeping newest
+    let b12 = db.maybe_run_scheduled_backup(day12).unwrap().unwrap();
+    let list = db.list_backups().unwrap();
+    let scheduled_names: Vec<_> = list
+        .iter()
+        .filter(|b| b.kind == BackupKind::Scheduled)
+        .map(|b| b.file_name.clone())
+        .collect();
+    assert_eq!(scheduled_names, vec![b12.file_name.clone()]);
+    assert!(list.iter().any(|b| b.file_name == manual.file_name));
+
+    // Even if retention window is tiny and backup is super old, newest scheduled backup is kept
+    db.update_backup_settings(true, 1, 1, true).unwrap();
+    let day30 = chrono::Local
+        .with_ymd_and_hms(2026, 12, 31, 12, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp();
+    let b30 = db.maybe_run_scheduled_backup(day30).unwrap().unwrap();
+    let list_after = db.list_backups().unwrap();
+    let scheduled_after: Vec<_> = list_after
+        .iter()
+        .filter(|b| b.kind == BackupKind::Scheduled)
+        .collect();
+    assert_eq!(scheduled_after.len(), 1);
+    assert_eq!(scheduled_after[0].file_name, b30.file_name);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_pre_upgrade_backup_before_schema_migration() {
+    use timetrace_lib::models::BackupKind;
+
+    let dir = temp_db_dir("backup_upgrade");
+    fs::create_dir_all(&dir).unwrap();
+
+    // Seed a legacy DB without last_app_version
+    {
+        let conn = rusqlite::Connection::open(dir.join(DB_FILENAME)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, color TEXT NOT NULL, is_system INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+             CREATE TABLE apps (id INTEGER PRIMARY KEY AUTOINCREMENT, app_key TEXT NOT NULL UNIQUE, exe_name TEXT NOT NULL, display_name TEXT NOT NULL, custom_alias TEXT, exe_path TEXT, icon_base64 TEXT, category_id INTEGER NOT NULL, is_ignored INTEGER NOT NULL DEFAULT 0, first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL);
+             CREATE TABLE usage_segments (id INTEGER PRIMARY KEY AUTOINCREMENT, app_id INTEGER NOT NULL, start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL);
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO categories (name, color, is_system, sort_order, created_at) VALUES ('未分类', '#94A3B8', 1, 999, 100);
+             INSERT INTO apps (app_key, exe_name, display_name, category_id, first_seen_at, last_seen_at) VALUES ('legacy.exe', 'legacy.exe', 'Legacy App', 1, 100, 200);
+             INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (1, 100, 500);",
+        )
+        .unwrap();
+    }
+
+    // Open with 0.1.7 -> creates legacy -> v0.1.7 pre-upgrade backup before adding is_manual/note columns
+    let db1 = Database::open_with_version(dir.clone(), "0.1.7").unwrap();
+    let backups1 = db1.list_backups().unwrap();
+    let pre1: Vec<_> = backups1
+        .iter()
+        .filter(|b| b.kind == BackupKind::PreUpgrade)
+        .collect();
+    assert_eq!(pre1.len(), 1);
+    assert_eq!(pre1[0].version_tag.as_deref(), Some("旧版本 → v0.1.7"));
+
+    // Verify pre-upgrade snapshot is valid and reflects pre-migration state
+    {
+        let conn = rusqlite::Connection::open(&pre1[0].file_path).unwrap();
+        let check: String = conn
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        let seg_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_segments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seg_count, 1);
+    }
+    drop(db1);
+
+    // Re-open with same version 0.1.7 -> must NOT create duplicate pre-upgrade backup
+    let db2 = Database::open_with_version(dir.clone(), "0.1.7").unwrap();
+    let pre2: Vec<_> = db2
+        .list_backups()
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.kind == BackupKind::PreUpgrade)
+        .collect();
+    assert_eq!(pre2.len(), 1);
+    drop(db2);
+
+    // Upgrade to 0.1.8 -> creates v0.1.7 -> v0.1.8 pre-upgrade backup
+    let db3 = Database::open_with_version(dir.clone(), "0.1.8").unwrap();
+    let pre3: Vec<_> = db3
+        .list_backups()
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.kind == BackupKind::PreUpgrade)
+        .collect();
+    assert_eq!(pre3.len(), 2);
+    assert!(pre3
+        .iter()
+        .any(|b| b.version_tag.as_deref() == Some("v0.1.7 → v0.1.8")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_manual_backup_delete_and_restore_with_safety_snapshot() {
+    use timetrace_lib::models::BackupKind;
+
+    let dir = temp_db_dir("backup_restore");
+    let db = Database::open_with_version(dir.clone(), "0.1.8").unwrap();
+
+    // Path traversal & invalid filename guards
+    assert!(db.delete_backup("../timetrace.db").is_err());
+    assert!(db.delete_backup("sub/a.db").is_err());
+    assert!(db.delete_backup("notes.txt").is_err());
+    assert!(db.restore_from_backup("..\\timetrace.db").is_err());
+
+    // Initial state: 1 app, 1000s segment
+    let (app_id, _) = db
+        .upsert_app("alpha.exe", "alpha.exe", "Alpha", None, None, 1000)
+        .unwrap();
+    db.insert_segment(app_id, 1000, 2000).unwrap();
+
+    let snap1 = db.create_manual_backup(2100).unwrap();
+    assert_eq!(snap1.kind, BackupKind::Manual);
+    assert!(snap1.size_bytes > 0);
+
+    // Mutate DB: add another segment (total 1500s)
+    db.insert_segment(app_id, 3000, 3500).unwrap();
+    assert_eq!(db.get_home_stats(0, 10000).unwrap().total_seconds, 1500);
+
+    // Restore snap1 -> live DB reverts to 1000s, safety PreRestore snapshot holds 1500s
+    let res = db.restore_from_backup(&snap1.file_name).unwrap();
+    assert_eq!(res.restored_file_name, snap1.file_name);
+    assert_eq!(db.get_home_stats(0, 10000).unwrap().total_seconds, 1000);
+
+    let list = db.list_backups().unwrap();
+    assert!(list
+        .iter()
+        .any(|b| b.file_name == res.safety_backup_file_name && b.kind == BackupKind::PreRestore));
+
+    // Restore the safety snapshot -> back to 1500s
+    let res2 = db.restore_from_backup(&res.safety_backup_file_name).unwrap();
+    assert_eq!(res2.restored_file_name, res.safety_backup_file_name);
+    assert_eq!(db.get_home_stats(0, 10000).unwrap().total_seconds, 1500);
+
+    // Delete snap1
+    db.delete_backup(&snap1.file_name).unwrap();
+    assert!(!db
+        .list_backups()
+        .unwrap()
+        .iter()
+        .any(|b| b.file_name == snap1.file_name));
+
+    let _ = fs::remove_dir_all(&dir);
+}

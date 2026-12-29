@@ -1,26 +1,34 @@
 use crate::bootstrap;
 use crate::models::{
-    AppInfo, AppSettings, AppStat, Category, CategoryStat, ConflictMode, DeleteRangePreview,
-    HomeStats, ManualSegmentPreview, ManualSegmentResult, MediaCleanupPreview, MediaCleanupResult,
-    MediaRetentionSettings, MigrateMode, PatinaImportPreview, PatinaImportResult,
-    PluginAudioSegment, PluginMediaPlay, PluginSegment, ReassignResult, TargetDirCheck,
-    TimelineSegment,
+    AppInfo, AppSettings, AppStat, BackupFileInfo, BackupKind, BackupSettings, Category,
+    CategoryStat, ConflictMode, DeleteRangePreview, HomeStats, ManualSegmentPreview,
+    ManualSegmentResult, MediaCleanupPreview, MediaCleanupResult, MediaRetentionSettings,
+    MigrateMode, PatinaImportPreview, PatinaImportResult, PluginAudioSegment, PluginMediaPlay,
+    PluginSegment, ReassignResult, RestoreBackupResult, TargetDirCheck, TimelineSegment,
 };
 use crate::patina_import;
-use chrono::{Local, TimeZone, Utc};
+use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use parking_lot::Mutex;
 use rusqlite::{backup::Backup, params, Connection, OptionalExtension, Transaction};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 static MANUAL_APP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DB_FILENAME: &str = "timetrace.db";
+pub const BACKUPS_DIR_NAME: &str = "backups";
 pub const UNCATEGORIZED_NAME: &str = "未分类";
 pub const UNCATEGORIZED_COLOR: &str = "#94A3B8";
+
+const PRE_UPGRADE_MAX_KEEP: usize = 5;
+const PRE_RESTORE_MAX_KEEP: usize = 5;
+const AUTO_BACKUP_MIN_INTERVAL_DAYS: u32 = 1;
+const AUTO_BACKUP_MAX_INTERVAL_DAYS: u32 = 30;
+const AUTO_BACKUP_MIN_RETENTION_DAYS: u32 = 1;
+const AUTO_BACKUP_MAX_RETENTION_DAYS: u32 = 365;
 
 pub struct Database {
     inner: Mutex<DbInner>,
@@ -34,11 +42,21 @@ struct DbInner {
 
 impl Database {
     pub fn open(data_dir: PathBuf) -> Result<Self, String> {
+        Self::open_with_version(data_dir, env!("CARGO_PKG_VERSION"))
+    }
+
+    pub fn open_with_version(data_dir: PathBuf, current_version: &str) -> Result<Self, String> {
         fs::create_dir_all(&data_dir)
             .map_err(|e| format!("Failed to create data directory {:?}: {}", data_dir, e))?;
         let db_path = data_dir.join(DB_FILENAME);
+        let db_existed = db_path.exists()
+            && fs::metadata(&db_path).map(|m| m.len() > 0).unwrap_or(false);
         let conn = open_connection(&db_path)?;
+        if db_existed {
+            maybe_backup_before_schema_init(&conn, &data_dir, current_version);
+        }
         let uncategorized_id = init_schema(&conn)?;
+        upsert_setting_conn(&conn, "last_app_version", current_version)?;
         Ok(Self {
             inner: Mutex::new(DbInner {
                 conn,
@@ -46,6 +64,10 @@ impl Database {
                 uncategorized_id,
             }),
         })
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.data_dir().join(BACKUPS_DIR_NAME)
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -665,6 +687,205 @@ impl Database {
             theme,
             autostart: autostart_actual,
             data_dir,
+        })
+    }
+
+    // ==================== Automated Backups & Snapshots ====================
+
+    pub fn get_backup_settings(&self) -> Result<BackupSettings, String> {
+        let auto_backup_enabled = self
+            .get_setting("auto_backup_enabled")?
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let interval_days = self
+            .get_setting("auto_backup_interval_days")?
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1)
+            .clamp(AUTO_BACKUP_MIN_INTERVAL_DAYS, AUTO_BACKUP_MAX_INTERVAL_DAYS);
+        let retention_days = self
+            .get_setting("auto_backup_retention_days")?
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(14)
+            .clamp(
+                AUTO_BACKUP_MIN_RETENTION_DAYS,
+                AUTO_BACKUP_MAX_RETENTION_DAYS,
+            );
+        let pre_upgrade_backup_enabled = self
+            .get_setting("pre_upgrade_backup_enabled")?
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let last_auto_backup_ts = self
+            .get_setting("last_auto_backup_ts")?
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&ts| ts > 0);
+        let backups_dir = self.backups_dir().to_string_lossy().to_string();
+
+        Ok(BackupSettings {
+            auto_backup_enabled,
+            interval_days,
+            retention_days,
+            pre_upgrade_backup_enabled,
+            last_auto_backup_ts,
+            backups_dir,
+        })
+    }
+
+    pub fn update_backup_settings(
+        &self,
+        auto_backup_enabled: bool,
+        interval_days: u32,
+        retention_days: u32,
+        pre_upgrade_backup_enabled: bool,
+    ) -> Result<BackupSettings, String> {
+        let clamped_interval =
+            interval_days.clamp(AUTO_BACKUP_MIN_INTERVAL_DAYS, AUTO_BACKUP_MAX_INTERVAL_DAYS);
+        let clamped_retention = retention_days.clamp(
+            AUTO_BACKUP_MIN_RETENTION_DAYS,
+            AUTO_BACKUP_MAX_RETENTION_DAYS,
+        );
+        self.set_setting(
+            "auto_backup_enabled",
+            if auto_backup_enabled { "true" } else { "false" },
+        )?;
+        self.set_setting("auto_backup_interval_days", &clamped_interval.to_string())?;
+        self.set_setting("auto_backup_retention_days", &clamped_retention.to_string())?;
+        self.set_setting(
+            "pre_upgrade_backup_enabled",
+            if pre_upgrade_backup_enabled {
+                "true"
+            } else {
+                "false"
+            },
+        )?;
+        self.get_backup_settings()
+    }
+
+    pub fn list_backups(&self) -> Result<Vec<BackupFileInfo>, String> {
+        list_backups_in_dir(&self.backups_dir())
+    }
+
+    pub fn create_manual_backup(&self, now_ts: i64) -> Result<BackupFileInfo, String> {
+        let inner = self.inner.lock();
+        create_backup_from_conn(&inner.conn, &inner.data_dir, BackupKind::Manual, None, now_ts)
+    }
+
+    pub fn is_scheduled_backup_due(&self, now_ts: i64) -> Result<bool, String> {
+        let settings = self.get_backup_settings()?;
+        if !settings.auto_backup_enabled {
+            return Ok(false);
+        }
+        let today = local_date_from_ts(now_ts);
+        if let Some(date_str) = self.get_setting("last_auto_backup_date")? {
+            if let Ok(last_date) = NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d") {
+                let diff = (today - last_date).num_days();
+                return Ok(diff >= settings.interval_days as i64);
+            }
+        }
+        match settings.last_auto_backup_ts {
+            None => Ok(true),
+            Some(last_ts) => Ok(now_ts - last_ts >= (settings.interval_days as i64) * 86_400),
+        }
+    }
+
+    pub fn maybe_run_scheduled_backup(&self, now_ts: i64) -> Result<Option<BackupFileInfo>, String> {
+        if !self.is_scheduled_backup_due(now_ts)? {
+            return Ok(None);
+        }
+        let retention_days = self.get_backup_settings()?.retention_days;
+        let (info, backups_dir) = {
+            let inner = self.inner.lock();
+            let created = create_backup_from_conn(
+                &inner.conn,
+                &inner.data_dir,
+                BackupKind::Scheduled,
+                None,
+                now_ts,
+            )?;
+            (created, inner.data_dir.join(BACKUPS_DIR_NAME))
+        };
+        self.set_setting("last_auto_backup_ts", &now_ts.to_string())?;
+        self.set_setting("last_auto_backup_date", &local_ymd_from_ts(now_ts))?;
+        prune_scheduled_backups(&backups_dir, now_ts, retention_days);
+        Ok(Some(info))
+    }
+
+    pub fn delete_backup(&self, file_name: &str) -> Result<(), String> {
+        validate_backup_file_name(file_name)?;
+        let path = self.backups_dir().join(file_name);
+        if !path.is_file() {
+            return Err("备份文件不存在".to_string());
+        }
+        fs::remove_file(&path).map_err(|e| format!("删除备份文件失败: {}", e))?;
+        Ok(())
+    }
+
+    pub fn restore_from_backup(&self, file_name: &str) -> Result<RestoreBackupResult, String> {
+        validate_backup_file_name(file_name)?;
+        let mut inner = self.inner.lock();
+        let backups_dir = inner.data_dir.join(BACKUPS_DIR_NAME);
+        let backup_path = backups_dir.join(file_name);
+        if !backup_path.is_file() {
+            return Err("目标备份文件不存在".to_string());
+        }
+
+        // Validate candidate backup before modifying live database
+        let src_conn = Connection::open(&backup_path)
+            .map_err(|e| format!("无法打开备份文件 {:?}: {}", backup_path, e))?;
+        let src_check: String = src_conn
+            .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+            .map_err(|e| format!("备份文件完整性校验失败: {}", e))?;
+        if src_check != "ok" {
+            return Err(format!("备份文件已损坏: {}", src_check));
+        }
+        for table in ["apps", "categories", "usage_segments", "settings"] {
+            let exists: i64 = src_conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("校验备份表结构失败: {}", e))?;
+            if exists == 0 {
+                return Err(format!("备份文件缺少核心数据表: {}", table));
+            }
+        }
+
+        // Create safety snapshot of current live database before overwriting
+        let safety = create_backup_from_conn(
+            &inner.conn,
+            &inner.data_dir,
+            BackupKind::PreRestore,
+            None,
+            Utc::now().timestamp(),
+        )?;
+        prune_backups_by_kind_count(&backups_dir, BackupKind::PreRestore, PRE_RESTORE_MAX_KEEP);
+
+        // Restore contents from backup snapshot into live connection
+        {
+            let backup = Backup::new(&src_conn, &mut inner.conn)
+                .map_err(|e| format!("初始化数据库恢复失败: {}", e))?;
+            backup
+                .run_to_completion(100, Duration::from_millis(10), None)
+                .map_err(|e| format!("执行数据库恢复失败: {}", e))?;
+        }
+        drop(src_conn);
+
+        let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let check: String = inner
+            .conn
+            .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+            .map_err(|e| format!("恢复后完整性校验失败: {}", e))?;
+        if check != "ok" {
+            return Err(format!("恢复后数据库校验异常: {}", check));
+        }
+
+        let new_uncat_id = init_schema(&inner.conn)?;
+        upsert_setting_conn(&inner.conn, "last_app_version", env!("CARGO_PKG_VERSION"))?;
+        inner.uncategorized_id = new_uncat_id;
+
+        Ok(RestoreBackupResult {
+            restored_file_name: file_name.to_string(),
+            safety_backup_file_name: safety.file_name,
         })
     }
 
@@ -2204,6 +2425,7 @@ impl Database {
         // Flush WAL before migration
         let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 
+        let is_load_existing = matches!(mode, MigrateMode::LoadExisting);
         match mode {
             MigrateMode::Move => {
                 if target_db_path.exists() {
@@ -2214,6 +2436,10 @@ impl Database {
                     &inner.data_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
                     &target_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
                 );
+                copy_dir_if_exists(
+                    &inner.data_dir.join(BACKUPS_DIR_NAME),
+                    &target_dir.join(BACKUPS_DIR_NAME),
+                );
             }
             MigrateMode::Overwrite => {
                 // Remove stale WAL/SHM files in target if present
@@ -2223,6 +2449,10 @@ impl Database {
                 copy_dir_if_exists(
                     &inner.data_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
                     &target_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
+                );
+                copy_dir_if_exists(
+                    &inner.data_dir.join(BACKUPS_DIR_NAME),
+                    &target_dir.join(BACKUPS_DIR_NAME),
                 );
             }
             MigrateMode::LoadExisting => {
@@ -2240,7 +2470,11 @@ impl Database {
         if check != "ok" {
             return Err(format!("目标数据库已损坏或格式无效: {}", check));
         }
+        if is_load_existing {
+            maybe_backup_before_schema_init(&new_conn, &target_dir, env!("CARGO_PKG_VERSION"));
+        }
         let new_uncat_id = init_schema(&new_conn)?;
+        upsert_setting_conn(&new_conn, "last_app_version", env!("CARGO_PKG_VERSION"))?;
 
         // Persist bootstrap pointer before switching in-memory handle
         bootstrap::save_data_dir(&target_dir)?;
@@ -2391,6 +2625,10 @@ fn init_schema(conn: &Connection) -> Result<i64, String> {
         ("theme", "system"),
         ("media_prune_enabled", "true"),
         ("media_prune_days", "30"),
+        ("auto_backup_enabled", "true"),
+        ("auto_backup_interval_days", "1"),
+        ("auto_backup_retention_days", "14"),
+        ("pre_upgrade_backup_enabled", "true"),
     ];
     for (k, v) in default_settings {
         conn.execute(
@@ -2729,6 +2967,389 @@ fn backup_conn_to_path(src: &Connection, dest_path: &Path) -> Result<(), String>
         .run_to_completion(100, Duration::from_millis(10), None)
         .map_err(|e| format!("复制数据库失败: {}", e))?;
     Ok(())
+}
+
+fn upsert_setting_conn(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|e| format!("Set setting {} failed: {}", key, e))?;
+    Ok(())
+}
+
+fn get_setting_conn(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("Get setting {} failed: {}", key, e))
+}
+
+fn sanitize_version_token(ver: &str) -> String {
+    let cleaned: String = ver
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn local_date_from_ts(ts: i64) -> NaiveDate {
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| dt.date_naive())
+        .unwrap_or_else(|| {
+            Utc.timestamp_opt(ts, 0)
+                .single()
+                .map(|dt| dt.date_naive())
+                .unwrap_or_else(|| Utc::now().date_naive())
+        })
+}
+
+fn local_ymd_from_ts(ts: i64) -> String {
+    local_date_from_ts(ts).format("%Y-%m-%d").to_string()
+}
+
+fn format_compact_local_ts(ts: i64) -> String {
+    let formatted = Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| dt.format("%Y%m%d-%H%M%S").to_string());
+    if let Some(s) = formatted {
+        return s;
+    }
+    Utc.timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| dt.format("%Y%m%d-%H%M%S").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+fn parse_compact_local_ts(s: &str) -> Option<i64> {
+    if s.len() != 15 {
+        return None;
+    }
+    let naive = NaiveDateTime::parse_from_str(s, "%Y%m%d-%H%M%S").ok()?;
+    Local
+        .from_local_datetime(&naive)
+        .single()
+        .or_else(|| Local.from_local_datetime(&naive).earliest())
+        .map(|dt| dt.timestamp())
+}
+
+fn format_upgrade_version_tag(from: &str, to: &str) -> String {
+    if from == "legacy" {
+        format!("旧版本 → v{}", to)
+    } else {
+        format!("v{} → v{}", from, to)
+    }
+}
+
+fn resolve_unique_backup_path(backups_dir: &Path, base_stem: &str) -> (String, PathBuf) {
+    let candidate = format!("{}.db", base_stem);
+    let path = backups_dir.join(&candidate);
+    if !path.exists() {
+        return (candidate, path);
+    }
+    for idx in 1..1000 {
+        let name = format!("{}-{}.db", base_stem, idx);
+        let p = backups_dir.join(&name);
+        if !p.exists() {
+            return (name, p);
+        }
+    }
+    let name = format!("{}-{}.db", base_stem, Utc::now().timestamp_millis());
+    let p = backups_dir.join(&name);
+    (name, p)
+}
+
+fn create_backup_from_conn(
+    src: &Connection,
+    data_dir: &Path,
+    kind: BackupKind,
+    version_pair: Option<(&str, &str)>,
+    now_ts: i64,
+) -> Result<BackupFileInfo, String> {
+    let backups_dir = data_dir.join(BACKUPS_DIR_NAME);
+    fs::create_dir_all(&backups_dir)
+        .map_err(|e| format!("无法创建备份目录 {:?}: {}", backups_dir, e))?;
+
+    let ts_str = format_compact_local_ts(now_ts);
+    let (base_stem, version_tag) = match kind {
+        BackupKind::Scheduled => (format!("timetrace-auto-{}", ts_str), None),
+        BackupKind::Manual => (format!("timetrace-manual-{}", ts_str), None),
+        BackupKind::PreRestore => (format!("timetrace-pre-restore-{}", ts_str), None),
+        BackupKind::PreUpgrade => {
+            let (from_raw, to_raw) = version_pair.unwrap_or(("legacy", env!("CARGO_PKG_VERSION")));
+            let from_clean = sanitize_version_token(from_raw);
+            let to_clean = sanitize_version_token(to_raw);
+            (
+                format!("timetrace-pre-upgrade-v{}-to-v{}-{}", from_clean, to_clean, ts_str),
+                Some(format_upgrade_version_tag(&from_clean, &to_clean)),
+            )
+        }
+    };
+
+    let (file_name, final_path) = resolve_unique_backup_path(&backups_dir, &base_stem);
+    let tmp_path = backups_dir.join(format!("{}.tmp", file_name));
+    let tmp_wal = backups_dir.join(format!("{}.tmp-wal", file_name));
+    let tmp_shm = backups_dir.join(format!("{}.tmp-shm", file_name));
+
+    let _ = fs::remove_file(&tmp_path);
+    let _ = fs::remove_file(&tmp_wal);
+    let _ = fs::remove_file(&tmp_shm);
+
+    let write_res = (|| -> Result<(), String> {
+        let mut dst = Connection::open(&tmp_path)
+            .map_err(|e| format!("无法打开临时备份文件 {:?}: {}", tmp_path, e))?;
+        {
+            let backup = Backup::new(src, &mut dst)
+                .map_err(|e| format!("初始化 SQLite 备份失败: {}", e))?;
+            backup
+                .run_to_completion(100, Duration::from_millis(10), None)
+                .map_err(|e| format!("写入 SQLite 备份失败: {}", e))?;
+        }
+        let check: String = dst
+            .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+            .map_err(|e| format!("备份完整性校验失败: {}", e))?;
+        if check != "ok" {
+            return Err(format!("备份文件完整性校验失败: {}", check));
+        }
+        drop(dst);
+        Ok(())
+    })();
+
+    let _ = fs::remove_file(&tmp_wal);
+    let _ = fs::remove_file(&tmp_shm);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("保存备份文件失败: {}", err));
+    }
+
+    let size_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    Ok(BackupFileInfo {
+        file_name,
+        file_path: final_path.to_string_lossy().to_string(),
+        kind,
+        created_ts: now_ts,
+        size_bytes,
+        version_tag,
+    })
+}
+
+fn maybe_backup_before_schema_init(conn: &Connection, data_dir: &Path, current_version: &str) {
+    let has_settings: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if has_settings == 0 {
+        return;
+    }
+
+    let enabled = get_setting_conn(conn, "pre_upgrade_backup_enabled")
+        .ok()
+        .flatten()
+        .map(|v| v != "false")
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+
+    let last_version = get_setting_conn(conn, "last_app_version").ok().flatten();
+    if last_version.as_deref() == Some(current_version) {
+        return;
+    }
+
+    let from_ver = last_version.as_deref().unwrap_or("legacy");
+    match create_backup_from_conn(
+        conn,
+        data_dir,
+        BackupKind::PreUpgrade,
+        Some((from_ver, current_version)),
+        Utc::now().timestamp(),
+    ) {
+        Ok(_) => {
+            prune_backups_by_kind_count(
+                &data_dir.join(BACKUPS_DIR_NAME),
+                BackupKind::PreUpgrade,
+                PRE_UPGRADE_MAX_KEEP,
+            );
+        }
+        Err(err) => {
+            log::warn!("Pre-upgrade backup failed: {}", err);
+        }
+    }
+}
+
+fn strip_collision_suffix(stem: &str) -> &str {
+    if stem.len() >= 15 && parse_compact_local_ts(&stem[stem.len() - 15..]).is_some() {
+        return stem;
+    }
+    if let Some((prefix, suffix)) = stem.rsplit_once('-') {
+        if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return prefix;
+        }
+    }
+    stem
+}
+
+fn parse_backup_filename(
+    file_name: &str,
+    file_path: &Path,
+    fallback_ts: i64,
+    size_bytes: u64,
+) -> BackupFileInfo {
+    let stem = file_name
+        .strip_suffix(".db")
+        .or_else(|| file_name.strip_suffix(".DB"))
+        .unwrap_or(file_name);
+
+    let (kind, created_ts, version_tag) = if let Some(rest) = stem.strip_prefix("timetrace-auto-") {
+        let base = strip_collision_suffix(rest);
+        let ts = parse_compact_local_ts(base).unwrap_or(fallback_ts);
+        (BackupKind::Scheduled, ts, None)
+    } else if let Some(rest) = stem.strip_prefix("timetrace-manual-") {
+        let base = strip_collision_suffix(rest);
+        let ts = parse_compact_local_ts(base).unwrap_or(fallback_ts);
+        (BackupKind::Manual, ts, None)
+    } else if let Some(rest) = stem.strip_prefix("timetrace-pre-restore-") {
+        let base = strip_collision_suffix(rest);
+        let ts = parse_compact_local_ts(base).unwrap_or(fallback_ts);
+        (BackupKind::PreRestore, ts, None)
+    } else if let Some(rest) = stem.strip_prefix("timetrace-pre-upgrade-") {
+        let base = strip_collision_suffix(rest);
+        if base.len() >= 16 && base.as_bytes()[base.len() - 16] == b'-' {
+            let ts_part = &base[base.len() - 15..];
+            let ver_part = &base[..base.len() - 16];
+            let ts = parse_compact_local_ts(ts_part).unwrap_or(fallback_ts);
+            let tag = ver_part.strip_prefix('v').and_then(|s| {
+                s.split_once("-to-v").map(|(from, to)| {
+                    format_upgrade_version_tag(from, to)
+                })
+            });
+            (BackupKind::PreUpgrade, ts, tag)
+        } else {
+            (BackupKind::PreUpgrade, fallback_ts, None)
+        }
+    } else {
+        (BackupKind::Manual, fallback_ts, None)
+    };
+
+    BackupFileInfo {
+        file_name: file_name.to_string(),
+        file_path: file_path.to_string_lossy().to_string(),
+        kind,
+        created_ts,
+        size_bytes,
+        version_tag,
+    }
+}
+
+fn list_backups_in_dir(backups_dir: &Path) -> Result<Vec<BackupFileInfo>, String> {
+    if !backups_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let entries = fs::read_dir(backups_dir)
+        .map_err(|e| format!("无法读取备份目录 {:?}: {}", backups_dir, e))?;
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name_os) = path.file_name() else {
+            continue;
+        };
+        let file_name = name_os.to_string_lossy().to_string();
+        let lower = file_name.to_lowercase();
+        if !lower.ends_with(".db") || lower.ends_with(".tmp") {
+            continue;
+        }
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let fallback_ts = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        items.push(parse_backup_filename(
+            &file_name,
+            &path,
+            fallback_ts,
+            meta.len(),
+        ));
+    }
+    items.sort_by(|a, b| {
+        b.created_ts
+            .cmp(&a.created_ts)
+            .then_with(|| b.file_name.cmp(&a.file_name))
+    });
+    Ok(items)
+}
+
+fn prune_scheduled_backups(backups_dir: &Path, now_ts: i64, retention_days: u32) {
+    let Ok(items) = list_backups_in_dir(backups_dir) else {
+        return;
+    };
+    let max_age_secs = (retention_days as i64) * 86_400;
+    let scheduled: Vec<BackupFileInfo> = items
+        .into_iter()
+        .filter(|b| b.kind == BackupKind::Scheduled)
+        .collect();
+    // Always keep index 0 (newest scheduled backup)
+    for item in scheduled.into_iter().skip(1) {
+        if now_ts - item.created_ts > max_age_secs {
+            let _ = fs::remove_file(&item.file_path);
+        }
+    }
+}
+
+fn prune_backups_by_kind_count(backups_dir: &Path, kind: BackupKind, max_keep: usize) {
+    let Ok(items) = list_backups_in_dir(backups_dir) else {
+        return;
+    };
+    let matching: Vec<BackupFileInfo> = items.into_iter().filter(|b| b.kind == kind).collect();
+    for item in matching.into_iter().skip(max_keep) {
+        let _ = fs::remove_file(&item.file_path);
+    }
+}
+
+fn validate_backup_file_name(file_name: &str) -> Result<(), String> {
+    if file_name.is_empty() {
+        return Err("备份文件名不能为空".to_string());
+    }
+    let lower = file_name.to_lowercase();
+    if !lower.ends_with(".db") {
+        return Err("仅支持 .db 格式的备份文件".to_string());
+    }
+    if file_name.contains(['/', '\\', ':']) {
+        return Err("非法的备份文件名".to_string());
+    }
+    let mut components = Path::new(file_name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err("非法的备份文件名".to_string()),
+    }
 }
 
 fn format_local_ts(ts: i64) -> String {

@@ -74,6 +74,17 @@ export function App() {
     }
   }, [notify]);
 
+  const reloadAllAppData = useCallback(async () => {
+    const [s, st, p] = await Promise.all([
+      api.getSettings(),
+      api.getTrackingStatus(),
+      api.listPlugins().catch(() => [] as PluginInfo[]),
+    ]);
+    setSettings(s);
+    setStatus(st);
+    setPlugins(p);
+  }, []);
+
   const enabledPlugins = useMemo(
     () => plugins.filter((p) => p.enabled && !p.loadError),
     [plugins]
@@ -185,6 +196,7 @@ export function App() {
             status={status}
             onSettingsChange={setSettings}
             onStatusChange={setStatus}
+            onDataReloaded={reloadAllAppData}
             deletePreset={deletePreset}
             onClearDeletePreset={() => setDeletePreset(null)}
             onNotify={notify}

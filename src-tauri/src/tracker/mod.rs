@@ -332,24 +332,7 @@ impl TrackerController {
             return;
         }
         let now = Utc::now().timestamp();
-        let mut st = self.inner.state.lock();
-        if let Some(ref mut seg) = st.active {
-            if now - seg.start_ts >= 1 {
-                persist_or_update_segment(&self.inner.db, seg, now);
-            }
-        }
-        for seg in st.active_audio.values_mut() {
-            let last_sound = seg.last_sound_ts;
-            if last_sound - seg.start_ts >= AUDIO_MIN_DURATION_SECS {
-                persist_or_update_audio_segment(&self.inner.db, seg, last_sound);
-            }
-        }
-        if let Some(ref mut track) = st.active_media {
-            let last_seen = track.last_seen_ts;
-            if last_seen - track.start_ts >= MEDIA_MIN_PERSIST_SECS {
-                persist_or_update_media_track(&self.inner.db, track, last_seen);
-            }
-        }
+        flush_active_segments_locked(&self.inner, now);
     }
 
     /// Flush and detach the active segment before destructive or overlapping DB edits.
@@ -448,6 +431,31 @@ fn tracker_loop(shared: Arc<TrackerShared>, rx: Receiver<power::WinEvent>) {
             let _ = shared
                 .db
                 .maybe_run_scheduled_media_cleanup(now, active_cover.as_deref());
+            if shared.db.is_scheduled_backup_due(now).unwrap_or(false) {
+                flush_active_segments_locked(&shared, now);
+                let _ = shared.db.maybe_run_scheduled_backup(now);
+            }
+        }
+    }
+}
+
+fn flush_active_segments_locked(shared: &Arc<TrackerShared>, now: i64) {
+    let mut st = shared.state.lock();
+    if let Some(ref mut seg) = st.active {
+        if now - seg.start_ts >= 1 {
+            persist_or_update_segment(&shared.db, seg, now);
+        }
+    }
+    for seg in st.active_audio.values_mut() {
+        let last_sound = seg.last_sound_ts;
+        if last_sound - seg.start_ts >= AUDIO_MIN_DURATION_SECS {
+            persist_or_update_audio_segment(&shared.db, seg, last_sound);
+        }
+    }
+    if let Some(ref mut track) = st.active_media {
+        let last_seen = track.last_seen_ts;
+        if last_seen - track.start_ts >= MEDIA_MIN_PERSIST_SECS {
+            persist_or_update_media_track(&shared.db, track, last_seen);
         }
     }
 }

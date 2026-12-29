@@ -2,11 +2,12 @@ use crate::autostart;
 use crate::db::Database;
 use crate::media_covers;
 use crate::models::{
-    AppInfo, AppSettings, BuiltinPluginTemplate, Category, ConflictMode, DeleteRangePreview,
-    ExeInspectResult, HomeStats, ManualSegmentPreview, ManualSegmentResult, MediaCleanupPreview,
-    MediaCleanupResult, MediaRetentionSettings, MigrateMode, NowPlayingInfo, PatinaImportPreview,
-    PatinaImportResult, PluginAudioSegment, PluginBundle, PluginInfo, PluginMediaPlay,
-    PluginSegment, ReassignResult, TargetDirCheck, TimelineSegment, TrackingStatus,
+    AppInfo, AppSettings, BackupFileInfo, BackupSettings, BuiltinPluginTemplate, Category,
+    ConflictMode, DeleteRangePreview, ExeInspectResult, HomeStats, ManualSegmentPreview,
+    ManualSegmentResult, MediaCleanupPreview, MediaCleanupResult, MediaRetentionSettings,
+    MigrateMode, NowPlayingInfo, PatinaImportPreview, PatinaImportResult, PluginAudioSegment,
+    PluginBundle, PluginInfo, PluginMediaPlay, PluginSegment, ReassignResult, RestoreBackupResult,
+    TargetDirCheck, TimelineSegment, TrackingStatus,
 };
 use crate::plugins;
 use crate::tracker::{win32_app, TrackerController};
@@ -432,6 +433,82 @@ pub fn export_sqlite_backup(
 ) -> Result<(), String> {
     state.tracker.flush_now();
     state.db.export_sqlite_backup(&PathBuf::from(dest_path))
+}
+
+#[tauri::command]
+pub fn get_backup_settings(state: State<'_, AppState>) -> Result<BackupSettings, String> {
+    state.db.get_backup_settings()
+}
+
+#[tauri::command]
+pub fn update_backup_settings(
+    state: State<'_, AppState>,
+    auto_backup_enabled: bool,
+    interval_days: u32,
+    retention_days: u32,
+    pre_upgrade_backup_enabled: bool,
+) -> Result<BackupSettings, String> {
+    state.db.update_backup_settings(
+        auto_backup_enabled,
+        interval_days,
+        retention_days,
+        pre_upgrade_backup_enabled,
+    )
+}
+
+#[tauri::command]
+pub fn list_backups(state: State<'_, AppState>) -> Result<Vec<BackupFileInfo>, String> {
+    state.db.list_backups()
+}
+
+#[tauri::command]
+pub fn create_backup_now(state: State<'_, AppState>) -> Result<BackupFileInfo, String> {
+    state.tracker.flush_now();
+    state.db.create_manual_backup(chrono::Utc::now().timestamp())
+}
+
+#[tauri::command]
+pub fn delete_backup(state: State<'_, AppState>, file_name: String) -> Result<(), String> {
+    state.db.delete_backup(&file_name)
+}
+
+#[tauri::command]
+pub fn restore_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_name: String,
+) -> Result<RestoreBackupResult, String> {
+    state.tracker.begin_migration_pause();
+    let res = state.db.restore_from_backup(&file_name);
+    state.tracker.end_migration_pause();
+
+    if res.is_ok() {
+        if let Ok(settings) = state.db.get_settings(autostart::is_autostart_enabled()) {
+            state
+                .tracker
+                .set_idle_threshold_minutes(settings.idle_threshold_minutes);
+            if let Some(tray) = app.tray_by_id("main-tray") {
+                let _ = tray.set_visible(settings.show_tray_icon);
+            }
+        }
+        sync_plugin_tracking_state(&state.db, &state.tracker);
+    }
+    res
+}
+
+#[tauri::command]
+pub fn open_backups_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.db.backups_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("无法创建备份目录: {}", e))?;
+    #[cfg(windows)]
+    {
+        Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("无法打开备份目录: {}", e))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

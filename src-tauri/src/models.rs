@@ -328,3 +328,41 @@ pub struct MediaCleanupResult {
     pub deleted_covers: usize,
     pub reclaimed_bytes: u64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKind {
+    Scheduled,
+    PreUpgrade,
+    Manual,
+    PreRestore,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSettings {
+    pub auto_backup_enabled: bool,
+    pub interval_days: u32,
+    pub retention_days: u32,
+    pub pre_upgrade_backup_enabled: bool,
+    pub last_auto_backup_ts: Option<i64>,
+    pub backups_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupFileInfo {
+    pub file_name: String,
+    pub file_path: String,
+    pub kind: BackupKind,
+    pub created_ts: i64,
+    pub size_bytes: u64,
+    pub version_tag: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreBackupResult {
+    pub restored_file_name: String,
+    pub safety_backup_file_name: String,
+}
