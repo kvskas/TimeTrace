@@ -64,10 +64,15 @@ class UsageCollector(
                         RawUsageEvent(
                             packageName = event.packageName.orEmpty(),
                             eventType = type,
-                            timestampMs = event.timeStamp
+                            timestampMs = event.timeStamp,
+                            className = event.className.orEmpty()
                         )
                     )
                 }
+            }
+
+            if (rawList.isEmpty() && !isFirstScan) {
+                return@withContext CollectResult(collectedCount = 0)
             }
 
             val initOpenPkg = if (!isFirstScan && prefs.openUsageStartMs in 1..startMs) {

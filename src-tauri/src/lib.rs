@@ -1,5 +1,5 @@
 mod autostart;
-mod bootstrap;
+pub mod bootstrap;
 mod commands;
 pub mod db;
 pub mod media_covers;

@@ -13,6 +13,7 @@ import {
   shiftMonthStr,
   toDateInputValue,
 } from "../utils/time";
+import { escapeHtml, sanitizeHexColor } from "../utils/html";
 
 type RangeMode = "day" | "week" | "month" | "custom";
 type ChartMode = "category" | "app";
@@ -74,19 +75,25 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
     return { startTs, endTs, label: `${s} ~ ${e}` };
   }, [rangeMode, anchorDate, customStart, customEnd, todayStr]);
 
+  const loadReqIdRef = useRef(0);
   const loadStats = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
     setLoading(true);
     try {
       const [data, devList] = await Promise.all([
         api.getHomeStats(range.startTs, range.endTs, selectedDeviceId),
         api.listDevices(),
       ]);
+      if (reqId !== loadReqIdRef.current) return;
       setStats(data);
       setDevices(devList);
     } catch (err) {
+      if (reqId !== loadReqIdRef.current) return;
       onNotify(`加载统计数据失败：${String(err)}`, "error");
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [range.startTs, range.endTs, selectedDeviceId, onNotify]);
 
@@ -128,11 +135,19 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
     }
   };
 
-  // Filtered ranking list based on linked pie selection
+  // Filtered ranking list based on linked pie selection (handles merged cross-device categories)
   const rankedApps = useMemo(() => {
     if (!stats) return [];
     if (chartMode === "category" && selectedCategoryId !== null) {
-      return stats.byApp.filter((a) => a.categoryId === selectedCategoryId);
+      const cat = stats.byCategory.find(
+        (c) => c.categoryId === selectedCategoryId || c.mergedCategoryIds?.includes(selectedCategoryId),
+      );
+      const idSet = new Set(
+        cat?.mergedCategoryIds && cat.mergedCategoryIds.length > 0
+          ? cat.mergedCategoryIds
+          : [selectedCategoryId],
+      );
+      return stats.byApp.filter((a) => idSet.has(a.categoryId));
     }
     return stats.byApp;
   }, [stats, chartMode, selectedCategoryId]);
@@ -176,11 +191,14 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
           textStyle: { color: isDark ? "#f1f5f9" : "#0f172a", fontSize: 12 },
           formatter: (params: unknown) => {
             const p = params as { name: string; value: number; percent: number; color: string };
+            const safeColor = sanitizeHexColor(p.color);
+            const safeName = escapeHtml(p.name);
+            const safePercent = Number.isFinite(p.percent) ? p.percent : 0;
             return `<div style="display:flex;align-items:center;gap:6px;">
-              <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${p.color}"></span>
-              <strong>${p.name}</strong>
+              <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${safeColor}"></span>
+              <strong>${safeName}</strong>
             </div>
-            <div style="margin-top:4px;">${formatDuration(p.value)}（${p.percent}%）</div>`;
+            <div style="margin-top:4px;">${formatDuration(p.value)}（${safePercent}%）</div>`;
           },
         },
         title: {
@@ -269,7 +287,11 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
     if (chartMode === "app") {
       setSelectedAppId((prev) => (prev === appId ? null : appId));
     } else {
-      setSelectedCategoryId((prev) => (prev === categoryId ? null : categoryId));
+      const canonicalCatId =
+        stats?.byCategory.find(
+          (c) => c.categoryId === categoryId || c.mergedCategoryIds?.includes(categoryId),
+        )?.categoryId ?? categoryId;
+      setSelectedCategoryId((prev) => (prev === canonicalCatId ? null : canonicalCatId));
     }
   };
 

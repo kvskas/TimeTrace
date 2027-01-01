@@ -49,6 +49,7 @@ export interface CategoryStatItem {
   color: string;
   durationSeconds: number;
   percentage: number;
+  mergedCategoryIds?: number[];
 }
 
 export interface AppStatItem {

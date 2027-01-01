@@ -68,6 +68,8 @@ pub struct CategoryStat {
     pub color: String,
     pub duration_seconds: i64,
     pub percentage: f64,
+    #[serde(default)]
+    pub merged_category_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -552,30 +554,4 @@ pub struct SyncAppCategoryBinding {
 pub struct SyncCategoriesSnapshot {
     pub categories: Vec<SyncCategoryItem>,
     pub app_categories: Vec<SyncAppCategoryBinding>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncCreateCategoryItem {
-    pub name: String,
-    #[serde(default)]
-    pub color: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncCategoryAssignmentItem {
-    pub app_key: String,
-    pub category_name: String,
-    #[serde(default)]
-    pub category_color: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncCategoryChangeRequest {
-    #[serde(default)]
-    pub create_categories: Vec<SyncCreateCategoryItem>,
-    #[serde(default)]
-    pub assignments: Vec<SyncCategoryAssignmentItem>,
 }

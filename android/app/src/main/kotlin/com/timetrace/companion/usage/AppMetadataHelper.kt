@@ -78,7 +78,7 @@ class AppMetadataHelper(
         }
         return AppEntity(
             packageName = packageName,
-            appKey = "android:$packageName",
+            appKey = "android:${packageName.trim().lowercase(java.util.Locale.ROOT)}",
             displayName = displayName,
             iconBase64 = iconBase64,
             updatedAtTs = System.currentTimeMillis() / 1000L

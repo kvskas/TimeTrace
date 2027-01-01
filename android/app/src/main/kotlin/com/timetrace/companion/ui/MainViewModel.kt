@@ -211,6 +211,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppResumed() {
         _dayOptions.value = buildLast7Days()
         refreshHealth()
+        if (app.preferences.current.foregroundKeepAliveEnabled) {
+            val hasNotifPerm = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU ||
+                androidx.core.content.ContextCompat.checkSelfPermission(
+                    app,
+                    android.Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            if (hasNotifPerm) {
+                com.timetrace.companion.system.KeepAliveForegroundService.start(app)
+            }
+        }
         viewModelScope.launch {
             runCatching { app.usageCollector.collectNow() }
             val p = app.preferences.current
@@ -285,10 +295,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveAndTestPairing(host: String, port: Int, token: String, pcName: String? = null) {
-        val cleanHost = host.trim()
+        val rawHost = host.trim()
         val cleanToken = token.trim()
-        if (cleanHost.isEmpty() || cleanToken.isEmpty() || port !in 1..65535) {
+        if (rawHost.isEmpty() || cleanToken.isEmpty() || port !in 1..65535) {
             _statusBanner.value = "请填写有效的 IP、端口和配对密钥"
+            return
+        }
+        val cleanHost = com.timetrace.companion.sync.LanAddressValidator.normalizeAndValidateHost(rawHost)
+        if (cleanHost == null) {
+            _statusBanner.value = "仅允许局域网私网 IP 或本机回环地址（127.0.0.1 / ::1），已拒绝域名或公网地址"
             return
         }
         viewModelScope.launch {

@@ -45,6 +45,7 @@ import {
   formatDateTime,
   formatDuration,
   getDayRange,
+  isValidDateStr,
   parseDateTimeLocal,
   toDateInputValue,
   toDateTimeLocalValue,
@@ -285,7 +286,8 @@ export function SettingsPage({
 
   // Idle threshold
   const handleSaveIdle = async () => {
-    const clamped = Math.max(1, Math.min(60, Math.round(idleInput)));
+    const raw = Number.isFinite(idleInput) ? idleInput : (settings?.idleThresholdMinutes ?? 5);
+    const clamped = Math.max(1, Math.min(60, Math.round(raw)));
     setIdleInput(clamped);
     setSavingIdle(true);
     try {
@@ -533,9 +535,13 @@ export function SettingsPage({
       let startTs: number | null = null;
       let endTs: number | null = null;
       if (!csvAllTime) {
+        if (!isValidDateStr(csvStartDate) || !isValidDateStr(csvEndDate)) {
+          onNotify("请选择有效的导出开始与结束日期", "error");
+          return;
+        }
         startTs = getDayRange(csvStartDate).startTs;
         endTs = getDayRange(csvEndDate).endTs;
-        if (endTs <= startTs) {
+        if (!Number.isFinite(startTs) || !Number.isFinite(endTs) || endTs <= startTs) {
           onNotify("导出日期范围无效", "error");
           return;
         }
@@ -548,19 +554,25 @@ export function SettingsPage({
   };
 
   // Patina Import
+  const patinaReqIdRef = useRef(0);
   const refreshPatinaPreview = useCallback(
     async (filePath: string, importCats: boolean, skipOverlap: boolean) => {
       if (!filePath) return;
+      const reqId = ++patinaReqIdRef.current;
       setPatinaPreviewLoading(true);
       setPatinaResult(null);
       try {
         const prev = await api.previewPatinaImport(filePath, importCats, skipOverlap);
+        if (reqId !== patinaReqIdRef.current) return;
         setPatinaPreview(prev);
       } catch (e) {
+        if (reqId !== patinaReqIdRef.current) return;
         setPatinaPreview(null);
         onNotify(`解析 Patina 数据库失败: ${String(e)}`, "error");
       } finally {
-        setPatinaPreviewLoading(false);
+        if (reqId === patinaReqIdRef.current) {
+          setPatinaPreviewLoading(false);
+        }
       }
     },
     [onNotify]
@@ -756,7 +768,12 @@ export function SettingsPage({
                 min={1}
                 max={60}
                 value={idleInput}
-                onChange={(e) => setIdleInput(Number(e.target.value))}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v)) {
+                    setIdleInput(v);
+                  }
+                }}
                 className="w-16 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-center text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
               <span className="text-xs text-slate-500">分钟</span>

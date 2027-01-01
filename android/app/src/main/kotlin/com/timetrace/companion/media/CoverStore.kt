@@ -25,7 +25,7 @@ class CoverStore(context: Context) {
         }
 
         val out = ByteArrayOutputStream()
-        val ok = if (scaled.hasAlpha()) {
+        val ok = if (hasVisibleTransparency(scaled)) {
             scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
         } else {
             scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
@@ -38,25 +38,42 @@ class CoverStore(context: Context) {
         return persistValidatedBytes(bytes)
     }
 
+    private fun hasVisibleTransparency(bitmap: Bitmap): Boolean {
+        if (!bitmap.hasAlpha()) return false
+        val w = bitmap.width
+        val h = bitmap.height
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            bitmap.getPixels(row, 0, w, 0, y, w, 1)
+            for (pixel in row) {
+                if ((pixel ushr 24) < 0xFF) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     fun saveRawBytes(bytes: ByteArray): String? {
         if (bytes.isEmpty() || bytes.size > MAX_RAW_COVER_BYTES) return null
         CoverHash.detectImageFormat(bytes) ?: return null
 
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            return null
+        }
         val needsResize = bytes.size > RESIZE_TRIGGER_BYTES ||
             bounds.outWidth > MAX_COVER_DIM ||
             bounds.outHeight > MAX_COVER_DIM
 
-        if (needsResize && bounds.outWidth > 0 && bounds.outHeight > 0) {
+        if (needsResize) {
             val sampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, MAX_COVER_DIM)
             val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-            if (decoded != null) {
-                val saved = saveBitmap(decoded)
-                decoded.recycle()
-                if (saved != null) return saved
-            }
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return null
+            val saved = saveBitmap(decoded)
+            decoded.recycle()
+            return saved
         }
 
         return persistValidatedBytes(bytes)

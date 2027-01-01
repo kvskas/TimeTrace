@@ -1,7 +1,6 @@
 use crate::db::Database;
 use crate::models::{
-    LanSyncStatus, NowPlayingInfo, RemoteNowPlayingPush, SyncCategoryChangeRequest,
-    SyncImportResult, SyncPayload,
+    LanSyncStatus, NowPlayingInfo, RemoteNowPlayingPush, SyncImportResult, SyncPayload,
 };
 use base64::Engine;
 use chrono::Utc;
@@ -9,11 +8,11 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_SYNC_PORT: u16 = 47832;
 pub const DISCOVERY_UDP_PORT: u16 = 47833;
@@ -22,7 +21,53 @@ pub const DISCOVERY_REPLY_MAGIC: &str = "TIMETRACE_HERE_V1";
 pub const SYNC_PROTOCOL_VERSION: u32 = 1;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const INITIAL_BODY_CAP: usize = 64 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 12;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+
+struct ConnectionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_connection(counter: &Arc<AtomicUsize>) -> Option<ConnectionGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur < MAX_CONCURRENT_CONNECTIONS {
+        match counter.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(ConnectionGuard {
+                    counter: Arc::clone(counter),
+                });
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+    None
+}
+
+pub fn is_allowed_sync_peer_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            } else {
+                let first = v6.segments()[0];
+                v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+            }
+        }
+    }
+}
 
 type SyncCallback = Arc<dyn Fn(&SyncImportResult) + Send + Sync + 'static>;
 type NowPlayingCallback = Arc<dyn Fn(Option<NowPlayingInfo>) + Send + Sync + 'static>;
@@ -33,6 +78,7 @@ struct RunningServer {
     port: u16,
     selected_ip: Option<String>,
     stop_flag: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
     handle: Option<JoinHandle<()>>,
     discovery_handle: Option<JoinHandle<()>>,
 }
@@ -44,6 +90,7 @@ struct LastSyncMeta {
 
 pub struct LanSyncController {
     db: Arc<Database>,
+    lifecycle_lock: Mutex<()>,
     server: Mutex<Option<RunningServer>>,
     last_sync: Arc<Mutex<LastSyncMeta>>,
     remote_now_playing: Arc<Mutex<Option<(NowPlayingInfo, i64)>>>,
@@ -83,6 +130,7 @@ impl LanSyncController {
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             db,
+            lifecycle_lock: Mutex::new(()),
             server: Mutex::new(None),
             last_sync: Arc::new(Mutex::new(LastSyncMeta {
                 ts: None,
@@ -106,6 +154,51 @@ impl LanSyncController {
         F: Fn(Option<NowPlayingInfo>) + Send + Sync + 'static,
     {
         *self.on_now_playing_updated.lock() = Some(Arc::new(cb));
+    }
+
+    pub fn running_config(&self) -> Option<(u16, Option<String>)> {
+        self.server
+            .lock()
+            .as_ref()
+            .map(|r| (r.port, r.selected_ip.clone()))
+    }
+
+    pub fn clear_remote_now_playing(&self) {
+        *self.remote_now_playing.lock() = None;
+        let cb = self.on_now_playing_updated.lock().clone();
+        if let Some(ref f) = cb {
+            f(None);
+        }
+    }
+
+    pub fn clear_remote_now_playing_for_device(&self, device_id: &str) {
+        let trimmed = device_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut cleared = false;
+        {
+            let mut guard = self.remote_now_playing.lock();
+            if guard
+                .as_ref()
+                .map(|(info, _)| info.device_id.as_deref() == Some(trimmed))
+                .unwrap_or(false)
+            {
+                *guard = None;
+                cleared = true;
+            }
+        }
+        if cleared {
+            let cb = self.on_now_playing_updated.lock().clone();
+            if let Some(ref f) = cb {
+                f(None);
+            }
+        }
+    }
+
+    pub fn active_cover_hash(&self) -> Option<String> {
+        self.current_remote_now_playing(None)
+            .and_then(|np| np.cover_hash)
     }
 
     pub fn current_remote_now_playing(&self, device_filter: Option<&str>) -> Option<NowPlayingInfo> {
@@ -171,6 +264,7 @@ impl LanSyncController {
         preferred_port: Option<u16>,
         selected_ip: Option<String>,
     ) -> Result<LanSyncStatus, String> {
+        let _life = self.lifecycle_lock.lock();
         let cleaned_ip = selected_ip
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -209,7 +303,8 @@ impl LanSyncController {
 
     /// Bind on an explicit address (e.g. `127.0.0.1:0` in tests).
     pub fn start_bound_for_test(&self, bind_addr: &str) -> Result<u16, String> {
-        self.stop();
+        let _life = self.lifecycle_lock.lock();
+        self.stop_inner();
         let listener =
             TcpListener::bind(bind_addr).map_err(|e| format!("Bind failed: {}", e))?;
         let port = listener
@@ -232,6 +327,8 @@ impl LanSyncController {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop_flag);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_conns_for_thread = Arc::clone(&active_conns);
         let db = Arc::clone(&self.db);
         let last_sync = Arc::clone(&self.last_sync);
         let remote_np = Arc::clone(&self.remote_now_playing);
@@ -243,13 +340,23 @@ impl LanSyncController {
             .spawn(move || {
                 while !stop_for_thread.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _peer)) => {
+                        Ok((mut stream, peer)) => {
+                            if !is_allowed_sync_peer_ip(peer.ip()) {
+                                continue;
+                            }
+                            let Some(guard) = try_acquire_connection(&active_conns_for_thread) else {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                                write_json_error(&mut stream, 503, "同步连接数已达上限，请稍后重试");
+                                continue;
+                            };
                             let db_c = Arc::clone(&db);
                             let last_c = Arc::clone(&last_sync);
                             let np_c = Arc::clone(&remote_np);
                             let cb_c = callback.clone();
                             let np_cb_c = np_callback.clone();
                             let _ = thread::spawn(move || {
+                                let _conn_guard = guard;
                                 handle_connection(stream, db_c, last_c, np_c, cb_c, np_cb_c);
                             });
                         }
@@ -287,13 +394,14 @@ impl LanSyncController {
             port,
             selected_ip,
             stop_flag,
+            active_conns,
             handle: Some(handle),
             discovery_handle,
         });
         Ok(())
     }
 
-    pub fn stop(&self) {
+    fn stop_inner(&self) {
         let running = self.server.lock().take();
         if let Some(mut r) = running {
             r.stop_flag.store(true, Ordering::Relaxed);
@@ -303,7 +411,17 @@ impl LanSyncController {
             if let Some(dh) = r.discovery_handle.take() {
                 let _ = dh.join();
             }
+            let wait_deadline = Instant::now() + Duration::from_millis(500);
+            while r.active_conns.load(Ordering::Acquire) > 0 && Instant::now() < wait_deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
         }
+        self.clear_remote_now_playing();
+    }
+
+    pub fn stop(&self) {
+        let _life = self.lifecycle_lock.lock();
+        self.stop_inner();
     }
 
     pub fn shutdown(&self) {
@@ -325,19 +443,20 @@ fn handle_connection(
     on_sync_completed: Option<SyncCallback>,
     on_now_playing_updated: Option<NowPlayingCallback>,
 ) {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(REQUEST_DEADLINE));
+    let _ = stream.set_write_timeout(Some(REQUEST_DEADLINE));
 
-    let req = match read_http_request(&mut stream) {
-        Ok(r) => r,
+    let headers = match read_http_headers(&mut stream, deadline) {
+        Ok(h) => h,
         Err((code, msg)) => {
             write_json_error(&mut stream, code, &msg);
             return;
         }
     };
 
-    // Constant-time-style bearer token check
+    // Constant-time bearer token check BEFORE inspecting/allocating/reading request body
     let expected_token = match db.get_or_create_sync_token() {
         Ok(t) => t,
         Err(e) => {
@@ -345,7 +464,7 @@ fn handle_connection(
             return;
         }
     };
-    let provided = req
+    let provided = headers
         .authorization
         .as_deref()
         .and_then(|v| {
@@ -362,6 +481,31 @@ fn handle_connection(
         write_json_error(&mut stream, 401, "未授权：配对密钥无效或已重置");
         return;
     }
+
+    let path = headers.path.split('?').next().unwrap_or(&headers.path);
+    if headers.method == "POST" && path == "/api/v1/sync/categories/push" {
+        write_json_error(&mut stream, 405, "分类仅支持在 PC 端编辑，已禁用移动端回写接口");
+        return;
+    }
+
+    let body = match read_http_body(
+        &mut stream,
+        headers.content_length,
+        headers.leftover_body,
+        deadline,
+    ) {
+        Ok(b) => b,
+        Err((code, msg)) => {
+            write_json_error(&mut stream, code, &msg);
+            return;
+        }
+    };
+
+    let req = ParsedRequest {
+        method: headers.method,
+        path: headers.path,
+        body,
+    };
 
     let path = req.path.split('?').next().unwrap_or(&req.path);
     match (req.method.as_str(), path) {
@@ -422,9 +566,22 @@ fn handle_connection(
             let title = push.title.trim().to_string();
             let device_id = push.device_id.trim().to_string();
             if !push.is_playing || title.is_empty() || device_id.is_empty() {
-                *remote_now_playing.lock() = None;
-                if let Some(ref cb) = on_now_playing_updated {
-                    cb(None);
+                let mut cleared = false;
+                if !device_id.is_empty() {
+                    let mut guard = remote_now_playing.lock();
+                    if guard
+                        .as_ref()
+                        .map(|(info, _)| info.device_id.as_deref() == Some(device_id.as_str()))
+                        .unwrap_or(false)
+                    {
+                        *guard = None;
+                        cleared = true;
+                    }
+                }
+                if cleared {
+                    if let Some(ref cb) = on_now_playing_updated {
+                        cb(None);
+                    }
                 }
                 write_json_ok(&mut stream, &serde_json::json!({ "ok": true }));
                 return;
@@ -504,41 +661,51 @@ fn handle_connection(
             Ok(snapshot) => write_json_ok(&mut stream, &snapshot),
             Err(e) => write_json_error(&mut stream, 500, &e),
         },
-        ("POST", "/api/v1/sync/categories/push") => {
-            let change: SyncCategoryChangeRequest = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => {
-                    write_json_error(&mut stream, 400, &format!("分类变更 JSON 无效: {}", e));
-                    return;
-                }
-            };
-            match db.apply_mobile_category_changes(&change) {
-                Ok(snapshot) => write_json_ok(&mut stream, &snapshot),
-                Err(e) => write_json_error(&mut stream, 400, &e),
-            }
-        }
         _ => {
             write_json_error(&mut stream, 404, "接口不存在");
         }
     }
 }
 
-struct ParsedRequest {
+struct ParsedHeaders {
     method: String,
     path: String,
     authorization: Option<String>,
+    content_length: usize,
+    leftover_body: Vec<u8>,
+}
+
+struct ParsedRequest {
+    method: String,
+    path: String,
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, (u16, String)> {
+fn remaining_read_timeout(deadline: Instant) -> Result<Duration, (u16, String)> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err((408, "请求超时".to_string()));
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
+fn read_http_headers(stream: &mut TcpStream, deadline: Instant) -> Result<ParsedHeaders, (u16, String)> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end;
 
     loop {
+        let remaining = remaining_read_timeout(deadline)?;
+        let _ = stream.set_read_timeout(Some(remaining));
         let n = match stream.read(&mut chunk) {
             Ok(n) => n,
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Err((408, "读取请求头超时".to_string()));
+            }
             Err(_) => return Err((400, "读取请求失败或已超时".to_string())),
         };
         if n == 0 {
@@ -587,22 +754,55 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, (u16, Stri
         }
     }
 
+    let body_start = header_end + 4;
+    let leftover_body = if body_start < buf.len() {
+        buf[body_start..].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    Ok(ParsedHeaders {
+        method,
+        path,
+        authorization,
+        content_length,
+        leftover_body,
+    })
+}
+
+fn read_http_body(
+    stream: &mut TcpStream,
+    content_length: usize,
+    leftover: Vec<u8>,
+    deadline: Instant,
+) -> Result<Vec<u8>, (u16, String)> {
     if content_length > MAX_BODY_BYTES {
         return Err((413, "同步请求体超过 16 MB 限制，请分批上传".to_string()));
     }
-
-    let body_start = header_end + 4;
-    let already_read = buf.len().saturating_sub(body_start);
-    let mut body = Vec::with_capacity(content_length);
-    if already_read > 0 {
-        let take = already_read.min(content_length);
-        body.extend_from_slice(&buf[body_start..body_start + take]);
+    if content_length == 0 {
+        return Ok(Vec::new());
     }
+
+    let mut body = Vec::with_capacity(content_length.min(INITIAL_BODY_CAP));
+    if !leftover.is_empty() {
+        let take = leftover.len().min(content_length);
+        body.extend_from_slice(&leftover[..take]);
+    }
+
+    let mut chunk = [0u8; 8192];
     while body.len() < content_length {
+        let remaining = remaining_read_timeout(deadline)?;
+        let _ = stream.set_read_timeout(Some(remaining));
         let need = (content_length - body.len()).min(chunk.len());
         let n = match stream.read(&mut chunk[..need]) {
             Ok(n) => n,
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Err((408, "读取请求体超时".to_string()));
+            }
             Err(_) => return Err((400, "读取请求体中断或超时".to_string())),
         };
         if n == 0 {
@@ -611,12 +811,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, (u16, Stri
         body.extend_from_slice(&chunk[..n]);
     }
 
-    Ok(ParsedRequest {
-        method,
-        path,
-        authorization,
-        body,
-    })
+    Ok(body)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -644,8 +839,11 @@ fn write_json_error(stream: &mut TcpStream, status: u16, message: &str) {
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let payload = serde_json::to_vec(&ErrorResponse {
@@ -783,6 +981,9 @@ pub fn spawn_discovery_responder(
             while !stop_flag.load(Ordering::Relaxed) {
                 match socket.recv_from(&mut buf) {
                     Ok((len, peer)) => {
+                        if !is_allowed_sync_peer_ip(peer.ip()) {
+                            continue;
+                        }
                         if let Ok(msg) = std::str::from_utf8(&buf[..len]) {
                             if msg.trim().starts_with(DISCOVERY_PROBE_MAGIC) {
                                 let reply = DiscoveryReply {

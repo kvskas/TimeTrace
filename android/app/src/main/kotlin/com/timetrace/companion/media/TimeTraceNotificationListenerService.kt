@@ -17,30 +17,65 @@ import com.timetrace.companion.usage.UsageAndSyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 class TimeTraceNotificationListenerService : NotificationListenerService() {
+    private sealed interface MediaEvent {
+        data class TrackUpdate(
+            val packageName: String,
+            val title: String,
+            val artist: String,
+            val album: String,
+            val isPlaying: Boolean,
+            val nowSec: Long,
+            val durationMs: Long,
+            val tickerText: String?,
+            val metadata: MediaMetadata?,
+            val largeIcon: Icon?
+        ) : MediaEvent
+
+        data class CoverResolved(
+            val packageName: String,
+            val title: String,
+            val artist: String,
+            val album: String,
+            val isPlaying: Boolean,
+            val coverHash: String,
+            val nowSec: Long,
+            val durationMs: Long,
+            val tickerText: String?
+        ) : MediaEvent
+
+        data class SessionRemoved(val packageName: String, val nowSec: Long) : MediaEvent
+        data class Tick(val nowSec: Long) : MediaEvent
+        data class FlushAndClear(val nowSec: Long) : MediaEvent
+    }
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val eventChannel = Channel<MediaEvent>(Channel.UNLIMITED)
     private val tracker = MediaSessionTracker()
     private val controllers = ConcurrentHashMap<String, Pair<MediaController, MediaController.Callback>>()
     private val notificationIcons = ConcurrentHashMap<String, Icon>()
     private val notificationTickers = ConcurrentHashMap<String, String>()
     private var mediaSessionManager: MediaSessionManager? = null
     private var tickJob: Job? = null
+    private var consumerJob: Job? = null
     private lateinit var coverResolver: CoverResolver
-    @Volatile
     private var lastPushedNpKey: String? = null
-    @Volatile
     private var lastPushedCoverHash: String? = null
-    @Volatile
     private var lastNpPushMs: Long = 0L
 
     private val sessionsChangedListener =
@@ -52,6 +87,118 @@ class TimeTraceNotificationListenerService : NotificationListenerService() {
         super.onCreate()
         val app = applicationContext as TimeTraceApp
         coverResolver = CoverResolver(app, app.coverStore)
+        startEventConsumer()
+    }
+
+    private fun startEventConsumer() {
+        consumerJob?.cancel()
+        consumerJob = serviceScope.launch {
+            for (event in eventChannel) {
+                runCatching { processMediaEvent(event) }
+            }
+        }
+    }
+
+    private suspend fun processMediaEvent(event: MediaEvent) {
+        val app = applicationContext as TimeTraceApp
+        val whitelist = app.preferences.current.musicWhitelist
+
+        when (event) {
+            is MediaEvent.TrackUpdate -> {
+                val emitted = tracker.onTrackUpdate(
+                    packageName = event.packageName,
+                    title = event.title,
+                    artist = event.artist,
+                    album = event.album,
+                    isPlaying = event.isPlaying,
+                    coverHash = null,
+                    nowSec = event.nowSec,
+                    whitelist = whitelist,
+                    durationMs = event.durationMs,
+                    tickerText = event.tickerText
+                )
+                persistPlays(emitted, triggerAutoSync = true)
+                val current = tracker.currentNowPlaying()
+                _nowPlaying.value = current
+                pushNowPlayingToPcIfPossible(current, forceHeartbeat = false)
+
+                if (event.metadata != null || event.largeIcon != null) {
+                    val allowHttps = app.preferences.current.allowHttpsCoverFetch
+                    serviceScope.launch {
+                        val coverHash = coverResolver.resolveCoverHash(
+                            metadata = event.metadata,
+                            notificationLargeIcon = event.largeIcon,
+                            allowHttpsCoverFetch = allowHttps
+                        )
+                        if (!coverHash.isNullOrBlank()) {
+                            eventChannel.trySend(
+                                MediaEvent.CoverResolved(
+                                    packageName = event.packageName,
+                                    title = event.title,
+                                    artist = event.artist,
+                                    album = event.album,
+                                    isPlaying = event.isPlaying,
+                                    coverHash = coverHash,
+                                    nowSec = System.currentTimeMillis() / 1000L,
+                                    durationMs = event.durationMs,
+                                    tickerText = event.tickerText
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            is MediaEvent.CoverResolved -> {
+                val cur = tracker.currentNowPlaying()
+                if (cur != null && cur.packageName == event.packageName && cur.coverHash == event.coverHash) {
+                    return
+                }
+                val emitted = tracker.onTrackUpdate(
+                    packageName = event.packageName,
+                    title = event.title,
+                    artist = event.artist,
+                    album = event.album,
+                    isPlaying = event.isPlaying,
+                    coverHash = event.coverHash,
+                    nowSec = event.nowSec,
+                    whitelist = whitelist,
+                    durationMs = event.durationMs,
+                    tickerText = event.tickerText
+                )
+                persistPlays(emitted, triggerAutoSync = true)
+                val updated = tracker.currentNowPlaying()
+                _nowPlaying.value = updated
+                pushNowPlayingToPcIfPossible(updated, forceHeartbeat = false)
+            }
+
+            is MediaEvent.SessionRemoved -> {
+                val emitted = tracker.onSessionRemoved(event.packageName, event.nowSec)
+                if (emitted != null) {
+                    persistPlays(listOf(emitted), triggerAutoSync = true)
+                }
+                val updated = tracker.currentNowPlaying()
+                _nowPlaying.value = updated
+                pushNowPlayingToPcIfPossible(updated, forceHeartbeat = false)
+            }
+
+            is MediaEvent.Tick -> {
+                val emitted = tracker.onTick(event.nowSec)
+                if (emitted.isNotEmpty()) {
+                    persistPlays(emitted, triggerAutoSync = true)
+                }
+                val current = tracker.currentNowPlaying()
+                _nowPlaying.value = current
+                pushNowPlayingToPcIfPossible(current, forceHeartbeat = true)
+            }
+
+            is MediaEvent.FlushAndClear -> {
+                val flushed = tracker.flushAll(event.nowSec)
+                persistPlays(flushed, triggerAutoSync = false)
+                _nowPlaying.value = null
+                pushNowPlayingToPcIfPossible(null, forceHeartbeat = false)
+            }
+        }
     }
 
     override fun onListenerConnected() {
@@ -71,24 +218,20 @@ class TimeTraceNotificationListenerService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         _isConnected.value = false
         stopMonitoring()
-        val nowSec = System.currentTimeMillis() / 1000L
-        val flushed = tracker.flushAll(nowSec)
-        serviceScope.launch { persistPlays(flushed) }
-        _nowPlaying.value = null
+        eventChannel.trySend(MediaEvent.FlushAndClear(System.currentTimeMillis() / 1000L))
         super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
         stopMonitoring()
+        eventChannel.close()
         val nowSec = System.currentTimeMillis() / 1000L
         val flushed = tracker.flushAll(nowSec)
         if (flushed.isNotEmpty()) {
-            val app = applicationContext as TimeTraceApp
-            CoroutineScope(Dispatchers.IO).launch {
-                flushed.forEach { play ->
-                    runCatching {
-                        app.appMetadataHelper.ensureAppCached(play.packageName)
-                        app.database.mediaPlayDao().insertIgnore(play.toEntity())
+            runBlocking {
+                withTimeoutOrNull(1_500L) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        persistPlays(flushed, triggerAutoSync = false)
                     }
                 }
             }
@@ -136,28 +279,20 @@ class TimeTraceNotificationListenerService : NotificationListenerService() {
         val text = notification.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         if (title.isEmpty()) return
 
-        serviceScope.launch {
-            val coverHash = coverResolver.resolveCoverHash(
-                metadata = null,
-                notificationLargeIcon = notificationIcons[pkg],
-                allowHttpsCoverFetch = app.preferences.current.allowHttpsCoverFetch
-            )
-            val nowSec = System.currentTimeMillis() / 1000L
-            val emitted = tracker.onTrackUpdate(
+        eventChannel.trySend(
+            MediaEvent.TrackUpdate(
                 packageName = pkg,
                 title = title,
                 artist = text,
                 album = "",
                 isPlaying = true,
-                coverHash = coverHash,
-                nowSec = nowSec,
-                whitelist = app.preferences.current.musicWhitelist
+                nowSec = System.currentTimeMillis() / 1000L,
+                durationMs = 0L,
+                tickerText = ticker,
+                metadata = null,
+                largeIcon = notificationIcons[pkg]
             )
-            persistPlays(emitted)
-            val current = tracker.currentNowPlaying()
-            _nowPlaying.value = current
-            pushNowPlayingToPcIfPossible(current, forceHeartbeat = false)
-        }
+        )
     }
 
     private fun startTicker() {
@@ -165,14 +300,7 @@ class TimeTraceNotificationListenerService : NotificationListenerService() {
         tickJob = serviceScope.launch {
             while (isActive) {
                 delay(5_000L)
-                val nowSec = System.currentTimeMillis() / 1000L
-                val emitted = tracker.onTick(nowSec)
-                if (emitted.isNotEmpty()) {
-                    persistPlays(emitted)
-                }
-                val current = tracker.currentNowPlaying()
-                _nowPlaying.value = current
-                pushNowPlayingToPcIfPossible(current, forceHeartbeat = true)
+                eventChannel.trySend(MediaEvent.Tick(System.currentTimeMillis() / 1000L))
             }
         }
     }
@@ -199,10 +327,7 @@ class TimeTraceNotificationListenerService : NotificationListenerService() {
             controllers.remove(pkg)?.let { (controller, callback) ->
                 runCatching { controller.unregisterCallback(callback) }
             }
-            val emitted = tracker.onSessionRemoved(pkg, nowSec)
-            if (emitted != null) {
-                serviceScope.launch { persistPlays(listOf(emitted)) }
-            }
+            eventChannel.trySend(MediaEvent.SessionRemoved(pkg, nowSec))
         }
 
         // Register new controllers
@@ -228,12 +353,7 @@ class TimeTraceNotificationListenerService : NotificationListenerService() {
 
                 override fun onSessionDestroyed() {
                     controllers.remove(pkg)
-                    val destroyedSec = System.currentTimeMillis() / 1000L
-                    val emitted = tracker.onSessionRemoved(pkg, destroyedSec)
-                    serviceScope.launch {
-                        if (emitted != null) persistPlays(listOf(emitted))
-                        _nowPlaying.value = tracker.currentNowPlaying()
-                    }
+                    eventChannel.trySend(MediaEvent.SessionRemoved(pkg, System.currentTimeMillis() / 1000L))
                 }
             }
             runCatching {
@@ -253,14 +373,7 @@ class TimeTraceNotificationListenerService : NotificationListenerService() {
         val app = applicationContext as TimeTraceApp
         val whitelist = app.preferences.current.musicWhitelist
         if (pkg !in whitelist) {
-            val nowSec = System.currentTimeMillis() / 1000L
-            val removed = tracker.onSessionRemoved(pkg, nowSec)
-            if (removed != null) {
-                serviceScope.launch {
-                    persistPlays(listOf(removed))
-                    _nowPlaying.value = tracker.currentNowPlaying()
-                }
-            }
+            eventChannel.trySend(MediaEvent.SessionRemoved(pkg, System.currentTimeMillis() / 1000L))
             return
         }
 
@@ -278,31 +391,21 @@ class TimeTraceNotificationListenerService : NotificationListenerService() {
         val durationMs = meta.getLong(MediaMetadata.METADATA_KEY_DURATION).coerceAtLeast(0L)
         val tickerText = notificationTickers[pkg]
         val isPlaying = playbackState?.state == PlaybackState.STATE_PLAYING
-        val nowSec = System.currentTimeMillis() / 1000L
 
-        serviceScope.launch {
-            val coverHash = coverResolver.resolveCoverHash(
-                metadata = metadata,
-                notificationLargeIcon = notificationIcons[pkg],
-                allowHttpsCoverFetch = app.preferences.current.allowHttpsCoverFetch
-            )
-            val emitted = tracker.onTrackUpdate(
+        eventChannel.trySend(
+            MediaEvent.TrackUpdate(
                 packageName = pkg,
                 title = title,
                 artist = artist,
                 album = album,
                 isPlaying = isPlaying,
-                coverHash = coverHash,
-                nowSec = nowSec,
-                whitelist = app.preferences.current.musicWhitelist,
+                nowSec = System.currentTimeMillis() / 1000L,
                 durationMs = durationMs,
-                tickerText = tickerText
+                tickerText = tickerText,
+                metadata = metadata,
+                largeIcon = notificationIcons[pkg]
             )
-            persistPlays(emitted)
-            val current = tracker.currentNowPlaying()
-            _nowPlaying.value = current
-            pushNowPlayingToPcIfPossible(current, forceHeartbeat = false)
-        }
+        )
     }
 
     private suspend fun pushNowPlayingToPcIfPossible(
@@ -373,7 +476,7 @@ class TimeTraceNotificationListenerService : NotificationListenerService() {
         }
     }
 
-    private suspend fun persistPlays(plays: List<CompletedMediaPlay>) {
+    private suspend fun persistPlays(plays: List<CompletedMediaPlay>, triggerAutoSync: Boolean) {
         if (plays.isEmpty()) return
         val app = applicationContext as TimeTraceApp
         val dao = app.database.mediaPlayDao()
@@ -387,7 +490,11 @@ class TimeTraceNotificationListenerService : NotificationListenerService() {
                 if (rowId != -1L) insertedAny = true
             }
         }
-        if (insertedAny && app.preferences.current.isPaired && UsageAndSyncWorker.isWifiConnected(app)) {
+        if (triggerAutoSync &&
+            insertedAny &&
+            app.preferences.current.isPaired &&
+            UsageAndSyncWorker.isWifiConnected(app)
+        ) {
             serviceScope.launch {
                 runCatching { app.syncManager.syncIncremental(auto = true) }
             }

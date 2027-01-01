@@ -38,7 +38,8 @@ object PairingUriParser {
 
         val version = params["v"]?.toIntOrNull() ?: 1
         if (version != 1) return null
-        val host = params["host"]?.takeIf { it.isNotBlank() } ?: return null
+        val rawHost = params["host"]?.takeIf { it.isNotBlank() } ?: return null
+        val host = LanAddressValidator.normalizeAndValidateHost(rawHost) ?: return null
         val port = params["port"]?.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
         val token = params["token"]?.takeIf { it.isNotBlank() } ?: return null
         val name = params["name"]?.takeIf { it.isNotBlank() }

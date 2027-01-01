@@ -6,6 +6,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 pub const MEDIA_COVERS_DIR_NAME: &str = "media_covers";
+pub const ORPHAN_GRACE_SECS: u64 = 600;
 const MAX_RAW_COVER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STORED_COVER_BYTES: usize = 1024 * 1024;
 const PNG_RESIZE_TRIGGER_BYTES: usize = 128 * 1024;
@@ -72,18 +73,17 @@ fn prepare_cover_bytes(raw_bytes: &[u8]) -> Option<(&'static str, &'static str, 
 
     // Only PNG decoding/resizing is compiled into the offline `image` crate.
     if ext == "png" && raw_bytes.len() > PNG_RESIZE_TRIGGER_BYTES {
-        if let Ok(img) = image::load_from_memory_with_format(raw_bytes, image::ImageFormat::Png) {
-            let (w, h) = img.dimensions();
-            if w > MAX_PNG_DIM || h > MAX_PNG_DIM {
-                let resized = img.thumbnail(MAX_PNG_DIM, MAX_PNG_DIM);
-                let mut buf = Cursor::new(Vec::new());
-                if resized.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
-                    let out = buf.into_inner();
-                    if out.len() <= MAX_STORED_COVER_BYTES {
-                        return Some((ext, mime, out));
-                    }
-                }
+        let img = image::load_from_memory_with_format(raw_bytes, image::ImageFormat::Png).ok()?;
+        let (w, h) = img.dimensions();
+        if w > MAX_PNG_DIM || h > MAX_PNG_DIM {
+            let resized = img.thumbnail(MAX_PNG_DIM, MAX_PNG_DIM);
+            let mut buf = Cursor::new(Vec::new());
+            resized.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+            let out = buf.into_inner();
+            if out.len() <= MAX_STORED_COVER_BYTES {
+                return Some((ext, mime, out));
             }
+            return None;
         }
     }
 
@@ -155,10 +155,23 @@ pub fn find_orphan_covers(
     data_dir: &Path,
     referenced_hashes: &HashSet<String>,
 ) -> Vec<(PathBuf, u64)> {
+    let empty = HashSet::new();
+    find_orphan_covers_with_grace(data_dir, referenced_hashes, &empty, 0)
+}
+
+/// List orphan covers respecting a modification-time grace period unless explicitly unlinked.
+pub fn find_orphan_covers_with_grace(
+    data_dir: &Path,
+    referenced_hashes: &HashSet<String>,
+    explicitly_unlinked: &HashSet<String>,
+    grace_secs: u64,
+) -> Vec<(PathBuf, u64)> {
     let dir = media_covers_dir(data_dir);
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
     };
+    let now = std::time::SystemTime::now();
+    let grace = std::time::Duration::from_secs(grace_secs);
     let mut orphans = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -171,8 +184,19 @@ pub fn find_orphan_covers(
         if !validate_cover_key(&name) {
             continue;
         }
-        if !referenced_hashes.contains(&name) {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if referenced_hashes.contains(&name) {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let eligible = explicitly_unlinked.contains(&name)
+            || grace_secs == 0
+            || meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .map(|age| age >= grace)
+                .unwrap_or(false);
+        if eligible {
             orphans.push((path, size));
         }
     }
@@ -185,7 +209,19 @@ pub fn delete_orphan_covers(
     data_dir: &Path,
     referenced_hashes: &HashSet<String>,
 ) -> (usize, u64) {
-    let orphans = find_orphan_covers(data_dir, referenced_hashes);
+    let empty = HashSet::new();
+    delete_orphan_covers_with_grace(data_dir, referenced_hashes, &empty, 0)
+}
+
+/// Delete orphan covers respecting a modification-time grace period unless explicitly unlinked.
+pub fn delete_orphan_covers_with_grace(
+    data_dir: &Path,
+    referenced_hashes: &HashSet<String>,
+    explicitly_unlinked: &HashSet<String>,
+    grace_secs: u64,
+) -> (usize, u64) {
+    let orphans =
+        find_orphan_covers_with_grace(data_dir, referenced_hashes, explicitly_unlinked, grace_secs);
     let mut deleted = 0usize;
     let mut reclaimed = 0u64;
     for (path, size) in orphans {

@@ -148,7 +148,7 @@ export function ManualRecordModal({
     }
 
     setLoadingMeta(true);
-    void Promise.all([api.listApps(false), api.listCategories()])
+    void Promise.all([api.listApps(false, "local"), api.listCategories("local")])
       .then(([appList, catList]) => {
         if (!active) return;
         setApps(appList);
@@ -335,7 +335,7 @@ export function ManualRecordModal({
     const existingInList = apps.find((a) => a.id === exeInspect.existingAppId);
     if (!existingInList) {
       try {
-        const refreshed = await api.listApps(false);
+        const refreshed = await api.listApps(false, "local");
         setApps(refreshed);
       } catch {
         // ignore refresh failure

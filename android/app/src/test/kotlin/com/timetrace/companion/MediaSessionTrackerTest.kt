@@ -116,4 +116,14 @@ class MediaSessionTrackerTest {
         assertEquals(3000L, emitted[0].startTs)
         assertEquals(3060L, emitted[0].endTs)
     }
+
+    @Test
+    fun lowercasesMixedCasePackageNameInAppKey() {
+        val tracker = MediaSessionTracker()
+        val mixedPkg = "com.Example.Music"
+        tracker.onTrackUpdate(mixedPkg, "Song", "Artist", "Album", true, null, 1000L, setOf(mixedPkg))
+        val flushed = tracker.flushAll(1030L)
+        assertEquals(1, flushed.size)
+        assertEquals("android:com.example.music", flushed[0].appKey)
+    }
 }

@@ -291,6 +291,7 @@
         .filter((a) => !a.isIgnored && isKnownMusicApp(a))
         .map((a) => a.id);
       return {
+        schemaVersion: 1,
         selectedCategoryIds: musicCats,
         includedAppIds: autoAppIds,
         excludedAppIds: [],
@@ -301,6 +302,7 @@
     }
     const validCatIds = new Set(state.categories.map((c) => c.id));
     return {
+      schemaVersion: 1,
       selectedCategoryIds: Array.isArray(raw.selectedCategoryIds)
         ? raw.selectedCategoryIds.filter((id) => validCatIds.has(id))
         : [],
@@ -1863,7 +1865,7 @@
         const inCat = catSet.has(app.categoryId);
         const isInc = incSet.has(app.id);
         const isExc = excSet.has(app.id);
-        const effectiveIn = !isExc && (inCat || isInc);
+        const effectiveIn = !isExc && (inCat || isInc || isKnownMusicApp(app));
         const hint = isKnownMusicApp(app) ? " · 推荐播放器" : "";
         const plat = app.platform === "android" || String(app.appKey || "").startsWith("android:") ? " [Android]" : "";
         return `

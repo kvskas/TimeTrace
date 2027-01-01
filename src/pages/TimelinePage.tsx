@@ -32,7 +32,6 @@ interface TimelinePageProps {
   onNotify: (msg: string, type?: "info" | "error") => void;
 }
 
-const DAY_SECONDS = 86400;
 const ZOOM_LEVELS = [1, 2, 4, 8, 16];
 
 export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
@@ -91,20 +90,27 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const dayRange = useMemo(() => getDayRange(dateStr), [dateStr]);
+  const daySeconds = Math.max(1, dayRange.endTs - dayRange.startTs);
 
+  const loadReqIdRef = useRef(0);
   const loadSegments = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
     setLoading(true);
     try {
       const [data, devList] = await Promise.all([
         api.getTimelineSegments(dayRange.startTs, dayRange.endTs, selectedDeviceId),
         api.listDevices(),
       ]);
+      if (reqId !== loadReqIdRef.current) return;
       setRawSegments(data);
       setDevices(devList);
     } catch (err) {
+      if (reqId !== loadReqIdRef.current) return;
       onNotify(`加载时间轴失败：${String(err)}`, "error");
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [dayRange.startTs, dayRange.endTs, selectedDeviceId, onNotify]);
 
@@ -156,16 +162,28 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
   );
 
   const filteredModalApps = useMemo(() => {
+    const targetPlatform = (() => {
+      if (!reassignTarget) return null;
+      if (reassignTarget.mode === "segment") {
+        return reassignTarget.seg.platform || (reassignTarget.seg.deviceId === "local" ? "windows" : "android");
+      }
+      const dev = devices.find((d) => d.id === reassignDeviceId);
+      return dev?.platform || (reassignDeviceId === "local" ? "windows" : "android");
+    })();
     const q = appSearch.trim().toLowerCase();
-    if (!q) return availableApps;
-    return availableApps.filter(
-      (a) =>
+    return availableApps.filter((a) => {
+      if (targetPlatform && (a.platform || "windows") !== targetPlatform) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         a.effectiveName.toLowerCase().includes(q) ||
         a.exeName.toLowerCase().includes(q) ||
         a.appKey.toLowerCase().includes(q) ||
-        a.categoryName.toLowerCase().includes(q),
-    );
-  }, [availableApps, appSearch]);
+        a.categoryName.toLowerCase().includes(q)
+      );
+    });
+  }, [availableApps, appSearch, reassignTarget, devices, reassignDeviceId]);
 
   const handleConfirmReassign = async () => {
     if (!reassignTarget || selectedAppId === null) return;
@@ -215,7 +233,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
   const selectionRange = useMemo(() => {
     if (brushStart === null || brushEnd === null) return null;
     const s = Math.max(0, Math.min(brushStart, brushEnd));
-    const e = Math.min(DAY_SECONDS, Math.max(brushStart, brushEnd));
+    const e = Math.min(daySeconds, Math.max(brushStart, brushEnd));
     if (e - s < 5) return null;
     return {
       offsetStart: Math.floor(s),
@@ -223,7 +241,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
       startTs: dayRange.startTs + Math.floor(s),
       endTs: dayRange.startTs + Math.ceil(e),
     };
-  }, [brushStart, brushEnd, dayRange.startTs]);
+  }, [brushStart, brushEnd, dayRange.startTs, daySeconds]);
 
   const filteredList = useMemo(() => {
     const q = searchText.trim().toLowerCase();
@@ -292,19 +310,19 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
 
   const ticks = useMemo(() => {
     const arr: { sec: number; label: string; major: boolean }[] = [];
-    for (let m = 0; m <= 24 * 60; m += tickMinutes) {
+    for (let m = 0; m * 60 <= daySeconds; m += tickMinutes) {
       const hh = String(Math.floor(m / 60)).padStart(2, "0");
       const mm = String(m % 60).padStart(2, "0");
       arr.push({ sec: m * 60, label: `${hh}:${mm}`, major: m % 60 === 0 });
     }
     return arr;
-  }, [tickMinutes]);
+  }, [tickMinutes, daySeconds]);
 
   const clientXToOffsetSec = (clientX: number): number => {
     if (!svgRef.current) return 0;
     const rect = svgRef.current.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    return ratio * DAY_SECONDS;
+    return ratio * daySeconds;
   };
 
   const handleSvgMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
@@ -327,16 +345,26 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
     return () => window.removeEventListener("mouseup", handleUp);
   }, [isBrushing]);
 
-  const handleWheelZoom = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!e.ctrlKey) return;
-    e.preventDefault();
-    const idx = ZOOM_LEVELS.indexOf(zoom);
-    if (e.deltaY < 0 && idx < ZOOM_LEVELS.length - 1) {
-      setZoom(ZOOM_LEVELS[idx + 1]);
-    } else if (e.deltaY > 0 && idx > 0) {
-      setZoom(ZOOM_LEVELS[idx - 1]);
-    }
-  };
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      setZoom((prev) => {
+        const idx = ZOOM_LEVELS.indexOf(prev);
+        if (e.deltaY < 0 && idx < ZOOM_LEVELS.length - 1) {
+          return ZOOM_LEVELS[idx + 1];
+        }
+        if (e.deltaY > 0 && idx > 0) {
+          return ZOOM_LEVELS[idx - 1];
+        }
+        return prev;
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   const stepZoom = (dir: -1 | 1) => {
     const idx = ZOOM_LEVELS.indexOf(zoom);
@@ -510,7 +538,6 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
         {/* Scrollable SVG Timeline */}
         <div
           ref={scrollContainerRef}
-          onWheel={handleWheelZoom}
           className="overflow-x-auto rounded-lg border border-slate-100 bg-slate-50/70 pb-2 dark:border-slate-800 dark:bg-slate-950/60"
         >
           <svg
@@ -567,7 +594,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
 
             {/* Grid & Ticks */}
             {ticks.map((t) => {
-              const x = (t.sec / DAY_SECONDS) * svgWidth;
+              const x = (t.sec / daySeconds) * svgWidth;
               return (
                 <g key={t.sec}>
                   <line
@@ -605,9 +632,9 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                 <g key={`segs-${track.deviceId}`}>
                   {track.segments.map((seg) => {
                     const startOff = Math.max(0, seg.startTs - dayRange.startTs);
-                    const endOff = Math.min(DAY_SECONDS, seg.endTs - dayRange.startTs);
-                    const x = (startOff / DAY_SECONDS) * svgWidth;
-                    const w = Math.max(1.5, ((endOff - startOff) / DAY_SECONDS) * svgWidth);
+                    const endOff = Math.min(daySeconds, seg.endTs - dayRange.startTs);
+                    const x = (startOff / daySeconds) * svgWidth;
+                    const w = Math.max(1.5, ((endOff - startOff) / daySeconds) * svgWidth);
                     return (
                       <rect
                         key={seg.id}
@@ -636,9 +663,9 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
             {/* Brush Overlay spanning all tracks */}
             {brushStart !== null && brushEnd !== null && Math.abs(brushEnd - brushStart) >= 5 && (
               <rect
-                x={(Math.min(brushStart, brushEnd) / DAY_SECONDS) * svgWidth}
+                x={(Math.min(brushStart, brushEnd) / daySeconds) * svgWidth}
                 y={trackStartY - 4}
-                width={(Math.abs(brushEnd - brushStart) / DAY_SECONDS) * svgWidth}
+                width={(Math.abs(brushEnd - brushStart) / daySeconds) * svgWidth}
                 height={totalTracksHeight + 8}
                 rx={4}
                 fill="#6366f1"
@@ -956,7 +983,10 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                   </span>
                   <select
                     value={reassignDeviceId}
-                    onChange={(e) => setReassignDeviceId(e.target.value)}
+                    onChange={(e) => {
+                      setReassignDeviceId(e.target.value);
+                      setSelectedAppId(null);
+                    }}
                     className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                   >
                     {devices.map((dev) => (
@@ -964,7 +994,6 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                         {dev.name}
                       </option>
                     ))}
-                    <option value="all">全部设备（含手机）</option>
                   </select>
                 </div>
               )}

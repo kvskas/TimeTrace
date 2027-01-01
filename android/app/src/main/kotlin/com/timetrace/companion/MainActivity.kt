@@ -129,8 +129,12 @@ private fun TimeTraceCompanionRoot(viewModel: MainViewModel) {
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { _ ->
-        viewModel.setForegroundKeepAliveEnabled(true)
+    ) { granted ->
+        if (granted) {
+            viewModel.setForegroundKeepAliveEnabled(true)
+        } else {
+            viewModel.setBanner("未授予通知权限，无法开启常驻保活服务")
+        }
     }
 
     val exportDocLauncher = rememberLauncherForActivityResult(

@@ -1,6 +1,7 @@
 use timetrace_lib::tracker::win32_app::is_trackable_foreground_state;
 use timetrace_lib::tracker::{
-    decide_fullscreen_fallback, FallbackDecision, ForegroundKind, OverrideKind,
+    compute_effective_idle_secs, decide_fullscreen_fallback, FallbackDecision, ForegroundKind,
+    OverrideKind,
 };
 
 #[test]
@@ -147,4 +148,24 @@ fn test_fullscreen_fallback_preserves_desktop_and_visible_apps() {
         ),
         None
     );
+}
+
+#[test]
+fn test_compute_effective_idle_secs_audio_keepalive() {
+    // Active foreground audio keeps idle time at 0
+    assert_eq!(compute_effective_idle_secs(1800, true, Some(2800), 2800), 0);
+
+    // 1 second after audio stops following 1800s of passive playback:
+    // effective idle should be 1s, NOT raw_idle_secs (1801s).
+    assert_eq!(compute_effective_idle_secs(1801, false, Some(2800), 2801), 1);
+
+    // Reaching 300s idle threshold after audio stopped at t=2800:
+    // effective idle is clamped to 300s so rollback_end = 3100 - 300 = 2800.
+    assert_eq!(compute_effective_idle_secs(2100, false, Some(2800), 3100), 300);
+
+    // Normal input reset where raw_idle_secs < (now - last_audio_keepalive_ts) uses raw idle.
+    assert_eq!(compute_effective_idle_secs(12, false, Some(2800), 2900), 12);
+
+    // Without prior keepalive, raw_idle_secs is returned unchanged.
+    assert_eq!(compute_effective_idle_secs(420, false, None, 2900), 420);
 }

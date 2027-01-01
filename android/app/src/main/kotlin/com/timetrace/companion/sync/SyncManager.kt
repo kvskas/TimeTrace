@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.OutputStream
+import java.util.Locale
 
 data class SyncRunOutcome(
     val ok: Boolean,
@@ -48,7 +49,8 @@ class SyncManager(
     private val cacheCleanupManager: CacheCleanupManager,
     private val lanDiscoveryClient: LanDiscoveryClient,
     private val syncClient: SyncClient,
-    private val gson: Gson = Gson()
+    private val gson: Gson = Gson(),
+    private val runInTransaction: suspend (suspend () -> Unit) -> Unit = { block -> block() }
 ) {
     private val syncMutex = Mutex()
 
@@ -127,13 +129,15 @@ class SyncManager(
                 model = preferences.current.deviceModel
             )
 
-            val batches = buildBatches(
+            val batches = SyncPayloadBatcher.buildBatches(
                 usageList = unsyncedUsage,
                 mediaList = unsyncedMedia,
                 appsByPkg = allApps,
                 missingCoverSet = missingCovers,
                 deviceMeta = deviceMeta,
-                maxPayloadBytes = MAX_HTTP_PAYLOAD_BYTES
+                maxPayloadBytes = MAX_HTTP_PAYLOAD_BYTES,
+                gson = gson,
+                loadCoverBase64 = { coverKey -> coverStore.readCoverBase64(coverKey) }
             )
 
             var totalInsertedUsage = 0
@@ -146,6 +150,11 @@ class SyncManager(
                 val pushRes = syncClient.pushPayload(host, port, token, batch.json)
                 if (pushRes.isFailure) {
                     val msg = pushRes.exceptionOrNull()?.message ?: "上传失败"
+                    if (totalInsertedUsage > 0 || totalInsertedMedia > 0 || totalUploadedCovers > 0) {
+                        val partialSummary = "部分同步（中断）：时长 +$totalInsertedUsage 段，听歌 +$totalInsertedMedia 首" +
+                            if (totalUploadedCovers > 0) "，封面 +$totalUploadedCovers" else ""
+                        preferences.recordSyncResult(syncedAtTs, partialSummary)
+                    }
                     return@withContext SyncRunOutcome(
                         ok = false,
                         message = "同步中断：$msg",
@@ -207,7 +216,7 @@ class SyncManager(
             )
 
             // Include covers while keeping file safely under PC 32 MB import limit.
-            val basePayload = SyncPayload(
+            var basePayload = SyncPayload(
                 protocolVersion = 1,
                 device = deviceMeta,
                 apps = appItems,
@@ -216,19 +225,36 @@ class SyncManager(
                 covers = emptyMap()
             )
             var currentBytes = gson.toJson(basePayload).toByteArray(Charsets.UTF_8).size
+            if (currentBytes > MAX_OFFLINE_PACKAGE_BYTES) {
+                basePayload = basePayload.copy(apps = appItems.map { it.copy(iconBase64 = null) })
+                currentBytes = gson.toJson(basePayload).toByteArray(Charsets.UTF_8).size
+            }
+            if (currentBytes > MAX_OFFLINE_PACKAGE_HARD_LIMIT_BYTES) {
+                return@runCatching ExportOutcome(
+                    ok = false,
+                    message = "待导出数据量超过 32 MB 离线包上限，请改用局域网分批同步或勾选「仅导出未同步」"
+                )
+            }
+
             val covers = LinkedHashMap<String, String>()
-            val coverHashes = mediaList.mapNotNull { it.coverHash?.trim()?.lowercase()?.takeIf { h -> h.isNotEmpty() } }
+            val coverHashes = mediaList.mapNotNull { it.coverHash?.trim()?.lowercase(Locale.ROOT)?.takeIf { h -> h.isNotEmpty() } }
                 .distinct()
             for (hash in coverHashes) {
                 val b64 = coverStore.readCoverBase64(hash) ?: continue
-                val addedSize = hash.length + b64.length + 12
-                if (currentBytes + addedSize > MAX_OFFLINE_PACKAGE_BYTES) break
+                val addedSize = hash.toByteArray(Charsets.UTF_8).size + b64.toByteArray(Charsets.UTF_8).size + 16
+                if (currentBytes + addedSize > MAX_OFFLINE_PACKAGE_BYTES) continue
                 covers[hash] = b64
                 currentBytes += addedSize
             }
 
             val finalJson = gson.toJson(basePayload.copy(covers = covers))
             val outBytes = finalJson.toByteArray(Charsets.UTF_8)
+            if (outBytes.size > PC_MAX_OFFLINE_BYTES) {
+                return@runCatching ExportOutcome(
+                    ok = false,
+                    message = "离线包体积超过 32 MB 上限，请改用局域网分批同步"
+                )
+            }
             outputStream.use { stream ->
                 stream.write(outBytes)
                 stream.flush()
@@ -255,147 +281,262 @@ class SyncManager(
                 val res = syncClient.fetchCategories(host, port, token)
                 if (res.isFailure) return@runCatching false
                 val snapshot = res.getOrThrow()
-                if (snapshot.categories.isNotEmpty()) {
-                    categoryDao.replaceAll(
-                        snapshot.categories
-                            .filter { it.name.isNotBlank() }
-                            .map { remoteCat ->
-                                CategoryEntity(
-                                    remoteId = remoteCat.id,
-                                    name = remoteCat.name.trim(),
-                                    color = remoteCat.color.ifBlank { "#6366F1" },
-                                    isSystem = remoteCat.isSystem,
-                                    sortOrder = remoteCat.sortOrder
-                                )
-                            }
-                    )
-                }
-                appDao.resetAllCategoriesToUncategorized()
-                for (binding in snapshot.appCategories) {
-                    if (binding.appKey.isNotBlank() && binding.categoryName.isNotBlank()) {
-                        appDao.applyRemoteCategory(binding.appKey, binding.categoryName)
+                runInTransaction {
+                    if (snapshot.categories.isNotEmpty()) {
+                        categoryDao.replaceAll(
+                            snapshot.categories
+                                .filter { it.name.isNotBlank() }
+                                .map { remoteCat ->
+                                    CategoryEntity(
+                                        remoteId = remoteCat.id,
+                                        name = remoteCat.name.trim(),
+                                        color = remoteCat.color.ifBlank { "#6366F1" },
+                                        isSystem = remoteCat.isSystem,
+                                        sortOrder = remoteCat.sortOrder
+                                    )
+                                }
+                        )
+                    }
+                    appDao.resetAllCategoriesToUncategorized()
+                    for (binding in snapshot.appCategories) {
+                        val key = binding.appKey.trim().lowercase(Locale.ROOT)
+                        val catName = binding.categoryName.trim()
+                        if (key.isNotEmpty() && catName.isNotEmpty()) {
+                            appDao.applyRemoteCategory(key, catName)
+                        }
                     }
                 }
                 true
             }.getOrDefault(false)
         }
 
-    private data class PreparedBatch(
-        val json: String,
-        val usageUids: List<String>,
-        val mediaUids: List<String>,
-        val coverKeys: Set<String>
-    )
+    companion object {
+        internal const val MAX_USAGE_PER_BATCH = 1500
+        internal const val MAX_MEDIA_PER_BATCH = 200
+        internal const val MAX_HTTP_PAYLOAD_BYTES = 8 * 1024 * 1024
+        private const val MAX_OFFLINE_PACKAGE_BYTES = 28 * 1024 * 1024
+        private const val MAX_OFFLINE_PACKAGE_HARD_LIMIT_BYTES = 31 * 1024 * 1024
+        private const val PC_MAX_OFFLINE_BYTES = 32 * 1024 * 1024
+    }
+}
 
-    private fun buildBatches(
+internal data class PreparedBatch(
+    val json: String,
+    val usageUids: List<String>,
+    val mediaUids: List<String>,
+    val coverKeys: Set<String>
+)
+
+internal object SyncPayloadBatcher {
+    private const val PC_MAX_BODY_BYTES = 16 * 1024 * 1024
+
+    fun buildBatches(
         usageList: List<UsageSegmentEntity>,
         mediaList: List<MediaPlayEntity>,
         appsByPkg: Map<String, AppEntity>,
         missingCoverSet: Set<String>,
         deviceMeta: SyncDeviceMeta,
-        maxPayloadBytes: Int
+        maxPayloadBytes: Int,
+        gson: Gson = Gson(),
+        loadCoverBase64: (String) -> String?
     ): List<PreparedBatch> {
         val batches = mutableListOf<PreparedBatch>()
         val sentAppPkgs = HashSet<String>()
         val queuedCoverKeys = HashSet<String>()
+        val normalizedMissing = missingCoverSet.map { it.trim().lowercase(Locale.ROOT) }.toSet()
+
+        fun utf8Len(s: String): Int = s.toByteArray(Charsets.UTF_8).size
+        val baseOverheadBytes = utf8Len(
+            gson.toJson(SyncPayload(protocolVersion = 1, device = deviceMeta))
+        ) + 256
+
+        val appItemCache = HashMap<String, Pair<SyncAppItem, Int>>()
+        fun getAppItemWithSize(pkg: String): Pair<SyncAppItem, Int>? {
+            appItemCache[pkg]?.let { return it }
+            val entity = appsByPkg[pkg] ?: return null
+            var item = SyncAppItem(
+                appKey = entity.appKey.trim().lowercase(Locale.ROOT),
+                packageName = entity.packageName,
+                displayName = entity.displayName,
+                iconBase64 = entity.iconBase64
+            )
+            var size = utf8Len(gson.toJson(item)) + 16
+            if (size > maxPayloadBytes / 2) {
+                item = item.copy(iconBase64 = null)
+                size = utf8Len(gson.toJson(item)) + 16
+            }
+            return (item to size).also { appItemCache[pkg] = it }
+        }
+
+        val coverCache = HashMap<String, String?>()
+        fun getCover(key: String): String? {
+            if (key in coverCache) return coverCache[key]
+            val loaded = loadCoverBase64(key)
+            coverCache[key] = loaded
+            return loaded
+        }
 
         var uIdx = 0
         var mIdx = 0
 
         while (uIdx < usageList.size || mIdx < mediaList.size) {
-            val batchUsage = mutableListOf<UsageSegmentEntity>()
-            val batchMedia = mutableListOf<MediaPlayEntity>()
+            val batchUsage = mutableListOf<SyncUsageSegmentItem>()
+            val batchUsageUids = mutableListOf<String>()
+            val batchMedia = mutableListOf<SyncMediaPlayItem>()
+            val batchMediaUids = mutableListOf<String>()
+            val batchApps = LinkedHashMap<String, SyncAppItem>()
             val batchCovers = LinkedHashMap<String, String>()
-            val batchPkgs = LinkedHashSet<String>()
+            var currentBytes = baseOverheadBytes
 
-            while (uIdx < usageList.size && batchUsage.size < MAX_USAGE_PER_BATCH) {
-                val seg = usageList[uIdx++]
-                batchUsage.add(seg)
-                if (seg.packageName !in sentAppPkgs) {
-                    batchPkgs.add(seg.packageName)
+            while (uIdx < usageList.size && batchUsage.size < SyncManager.MAX_USAGE_PER_BATCH) {
+                val seg = usageList[uIdx]
+                val segItem = SyncUsageSegmentItem(
+                    remoteUid = seg.remoteUid,
+                    appKey = seg.appKey.trim().lowercase(Locale.ROOT),
+                    startTs = seg.startTs,
+                    endTs = seg.endTs
+                )
+                val segBytes = utf8Len(gson.toJson(segItem)) + 8
+                val needApp = seg.packageName !in sentAppPkgs && seg.packageName !in batchApps
+                val appPair = if (needApp) getAppItemWithSize(seg.packageName) else null
+                val appBytes = appPair?.second ?: 0
+
+                val hasItems = batchUsage.isNotEmpty() || batchMedia.isNotEmpty()
+                if (hasItems && currentBytes + segBytes + appBytes > maxPayloadBytes) {
+                    break
                 }
+
+                batchUsage.add(segItem)
+                batchUsageUids.add(seg.remoteUid)
+                currentBytes += segBytes
+                if (appPair != null) {
+                    batchApps[seg.packageName] = appPair.first
+                    currentBytes += appPair.second
+                }
+                uIdx++
             }
 
-            var approxCoverBytes = 0
-            while (mIdx < mediaList.size && batchMedia.size < MAX_MEDIA_PER_BATCH) {
+            while (mIdx < mediaList.size && batchMedia.size < SyncManager.MAX_MEDIA_PER_BATCH) {
                 val play = mediaList[mIdx]
-                val coverKey = play.coverHash?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-                var nextCoverB64: String? = null
-                if (coverKey != null && coverKey in missingCoverSet && coverKey !in queuedCoverKeys && coverKey !in batchCovers) {
-                    val loaded = coverStore.readCoverBase64(coverKey)
+                val playItem = SyncMediaPlayItem(
+                    remoteUid = play.remoteUid,
+                    appKey = play.appKey.trim().lowercase(Locale.ROOT),
+                    sourceAppId = play.sourceAppId,
+                    title = play.title,
+                    artist = play.artist,
+                    album = play.album,
+                    coverHash = play.coverHash,
+                    startTs = play.startTs,
+                    endTs = play.endTs,
+                    alsoRecordAudioSegment = true
+                )
+                val playBytes = utf8Len(gson.toJson(playItem)) + 8
+                val needApp = play.sourceAppId !in sentAppPkgs && play.sourceAppId !in batchApps
+                val appPair = if (needApp) getAppItemWithSize(play.sourceAppId) else null
+                val appBytes = appPair?.second ?: 0
+
+                val coverKey = play.coverHash?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+                var candidateCover: String? = null
+                var coverBytes = 0
+                if (coverKey != null &&
+                    coverKey in normalizedMissing &&
+                    coverKey !in queuedCoverKeys &&
+                    coverKey !in batchCovers
+                ) {
+                    val loaded = getCover(coverKey)
                     if (loaded != null) {
-                        if (batchMedia.isNotEmpty() && approxCoverBytes + loaded.length > maxPayloadBytes / 2) {
-                            break
+                        val est = utf8Len(coverKey) + utf8Len(loaded) + 16
+                        if (baseOverheadBytes + playBytes + appBytes + est > maxPayloadBytes) {
+                            // Single cover exceeds budget even alone; skip it so the play record still syncs.
+                            coverCache[coverKey] = null
+                        } else {
+                            candidateCover = loaded
+                            coverBytes = est
                         }
-                        nextCoverB64 = loaded
                     }
                 }
-                batchMedia.add(play)
-                if (play.sourceAppId !in sentAppPkgs) {
-                    batchPkgs.add(play.sourceAppId)
+
+                val hasItems = batchUsage.isNotEmpty() || batchMedia.isNotEmpty()
+                if (hasItems && currentBytes + playBytes + appBytes + coverBytes > maxPayloadBytes) {
+                    break
                 }
-                if (coverKey != null && nextCoverB64 != null) {
-                    batchCovers[coverKey] = nextCoverB64
-                    approxCoverBytes += nextCoverB64.length + coverKey.length + 12
+
+                batchMedia.add(playItem)
+                batchMediaUids.add(play.remoteUid)
+                currentBytes += playBytes
+                if (appPair != null) {
+                    batchApps[play.sourceAppId] = appPair.first
+                    currentBytes += appPair.second
+                }
+                if (coverKey != null && candidateCover != null) {
+                    batchCovers[coverKey] = candidateCover
+                    currentBytes += coverBytes
                 }
                 mIdx++
             }
 
-            val batchApps = batchPkgs.mapNotNull { appsByPkg[it]?.toSyncAppItem() }
-            sentAppPkgs.addAll(batchPkgs)
+            sentAppPkgs.addAll(batchApps.keys)
             queuedCoverKeys.addAll(batchCovers.keys)
 
-            val payload = SyncPayload(
+            var payload = SyncPayload(
                 protocolVersion = 1,
                 device = deviceMeta,
-                apps = batchApps,
-                usageSegments = batchUsage.map { it.toSyncItem() },
-                mediaPlays = batchMedia.map { it.toSyncItem() },
+                apps = batchApps.values.toList(),
+                usageSegments = batchUsage,
+                mediaPlays = batchMedia,
                 covers = batchCovers
             )
+            var json = gson.toJson(payload)
+            var emittedCovers = batchCovers.keys.toSet()
+
+            // Final exact UTF-8 byte safety check against PC hard limit.
+            if (utf8Len(json) > maxPayloadBytes && payload.covers.isNotEmpty()) {
+                payload = payload.copy(covers = emptyMap())
+                emittedCovers = emptySet()
+                queuedCoverKeys.removeAll(batchCovers.keys)
+                json = gson.toJson(payload)
+            }
+            if (utf8Len(json) > PC_MAX_BODY_BYTES && payload.apps.any { it.iconBase64 != null }) {
+                payload = payload.copy(apps = payload.apps.map { it.copy(iconBase64 = null) })
+                json = gson.toJson(payload)
+            }
+
             batches.add(
                 PreparedBatch(
-                    json = gson.toJson(payload),
-                    usageUids = batchUsage.map { it.remoteUid },
-                    mediaUids = batchMedia.map { it.remoteUid },
-                    coverKeys = batchCovers.keys.toSet()
+                    json = json,
+                    usageUids = batchUsageUids,
+                    mediaUids = batchMediaUids,
+                    coverKeys = emittedCovers
                 )
             )
         }
         return batches
     }
-
-    private fun AppEntity.toSyncAppItem(): SyncAppItem = SyncAppItem(
-        appKey = appKey,
-        packageName = packageName,
-        displayName = displayName,
-        iconBase64 = iconBase64
-    )
-
-    private fun UsageSegmentEntity.toSyncItem(): SyncUsageSegmentItem = SyncUsageSegmentItem(
-        remoteUid = remoteUid,
-        appKey = appKey,
-        startTs = startTs,
-        endTs = endTs
-    )
-
-    private fun MediaPlayEntity.toSyncItem(): SyncMediaPlayItem = SyncMediaPlayItem(
-        remoteUid = remoteUid,
-        appKey = appKey,
-        sourceAppId = sourceAppId,
-        title = title,
-        artist = artist,
-        album = album,
-        coverHash = coverHash,
-        startTs = startTs,
-        endTs = endTs,
-        alsoRecordAudioSegment = true
-    )
-
-    companion object {
-        private const val MAX_USAGE_PER_BATCH = 1500
-        private const val MAX_MEDIA_PER_BATCH = 200
-        private const val MAX_HTTP_PAYLOAD_BYTES = 8 * 1024 * 1024
-        private const val MAX_OFFLINE_PACKAGE_BYTES = 28 * 1024 * 1024
-    }
 }
+
+private fun AppEntity.toSyncAppItem(): SyncAppItem = SyncAppItem(
+    appKey = appKey.trim().lowercase(Locale.ROOT),
+    packageName = packageName,
+    displayName = displayName,
+    iconBase64 = iconBase64
+)
+
+private fun UsageSegmentEntity.toSyncItem(): SyncUsageSegmentItem = SyncUsageSegmentItem(
+    remoteUid = remoteUid,
+    appKey = appKey.trim().lowercase(Locale.ROOT),
+    startTs = startTs,
+    endTs = endTs
+)
+
+private fun MediaPlayEntity.toSyncItem(): SyncMediaPlayItem = SyncMediaPlayItem(
+    remoteUid = remoteUid,
+    appKey = appKey.trim().lowercase(Locale.ROOT),
+    sourceAppId = sourceAppId,
+    title = title,
+    artist = artist,
+    album = album,
+    coverHash = coverHash,
+    startTs = startTs,
+    endTs = endTs,
+    alsoRecordAudioSegment = true
+)

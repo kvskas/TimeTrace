@@ -24,32 +24,6 @@ interface CategoryDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAllIgnore(categories: List<CategoryEntity>)
 
-    @Query("UPDATE categories SET remoteId = :remoteId, color = :color, isSystem = :isSystem, sortOrder = :sortOrder WHERE name = :name")
-    suspend fun updateByName(
-        name: String,
-        remoteId: Long?,
-        color: String,
-        isSystem: Boolean,
-        sortOrder: Int
-    )
-
-    @Transaction
-    suspend fun upsertByName(category: CategoryEntity) {
-        val inserted = insertIgnore(category)
-        if (inserted == -1L) {
-            updateByName(
-                name = category.name,
-                remoteId = category.remoteId,
-                color = category.color,
-                isSystem = category.isSystem,
-                sortOrder = category.sortOrder
-            )
-        }
-    }
-
-    @Query("DELETE FROM categories WHERE name = :name AND isSystem = 0")
-    suspend fun deleteByName(name: String)
-
     @Query("DELETE FROM categories")
     suspend fun deleteAll()
 
@@ -99,26 +73,11 @@ interface AppDao {
         apps.forEach { upsertMetadata(it) }
     }
 
-    @Query("UPDATE apps SET categoryName = :categoryName, categoryDirty = :dirty WHERE packageName = :packageName")
-    suspend fun updateCategory(packageName: String, categoryName: String, dirty: Boolean)
-
-    @Query("UPDATE apps SET categoryName = :categoryName WHERE appKey = :appKey AND categoryDirty = 0")
-    suspend fun applyRemoteCategoryIfClean(appKey: String, categoryName: String)
-
-    @Query("UPDATE apps SET categoryName = :categoryName, categoryDirty = 0 WHERE appKey = :appKey")
+    @Query("UPDATE apps SET categoryName = :categoryName, categoryDirty = 0 WHERE LOWER(appKey) = LOWER(:appKey)")
     suspend fun applyRemoteCategory(appKey: String, categoryName: String)
 
     @Query("UPDATE apps SET categoryName = '未分类', categoryDirty = 0")
     suspend fun resetAllCategoriesToUncategorized()
-
-    @Query("UPDATE apps SET categoryName = :toName, categoryDirty = :markDirty WHERE categoryName = :fromName")
-    suspend fun reassignCategoryName(fromName: String, toName: String, markDirty: Boolean)
-
-    @Query("SELECT * FROM apps WHERE categoryDirty = 1")
-    suspend fun getDirtyCategoryApps(): List<AppEntity>
-
-    @Query("UPDATE apps SET categoryDirty = 0 WHERE packageName IN (:packageNames)")
-    suspend fun clearCategoryDirty(packageNames: List<String>)
 
     @Query("SELECT * FROM apps")
     suspend fun getAll(): List<AppEntity>

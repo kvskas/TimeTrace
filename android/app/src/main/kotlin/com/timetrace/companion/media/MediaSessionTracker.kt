@@ -265,7 +265,7 @@ class MediaSessionTracker {
         return CompletedMediaPlay(
             remoteUid = "m_${startSec}_${endSec}_$suffix",
             packageName = session.packageName,
-            appKey = "android:${session.packageName}",
+            appKey = "android:${session.packageName.trim().lowercase(java.util.Locale.ROOT)}",
             sourceAppId = session.packageName,
             title = session.title,
             artist = session.artist,

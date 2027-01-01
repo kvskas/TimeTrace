@@ -29,6 +29,7 @@ const PERMISSION_LABELS: Record<string, string> = {
   "segments:read": "读取片段",
   "audio:read": "读取音频记录",
   "media:read": "读取媒体曲目与封面",
+  "media:write": "修改媒体白名单与清理数据",
   storage: "本地存储",
   network: "联网权限 (HTTPS)",
 };
@@ -323,7 +324,7 @@ export function PluginsPage({
                             <span
                               key={perm}
                               className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                                perm === "network"
+                                perm === "network" || perm === "media:write"
                                   ? "bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200"
                                   : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
                               }`}
@@ -426,7 +427,8 @@ export function PluginsPage({
                 <li><code>TimeTrace.getStats(startTs, endTs)</code> — 需 <code>stats:read</code></li>
                 <li><code>TimeTrace.querySegments({`{ startTs, endTs, appIds }`})</code> — 需 <code>segments:read</code></li>
                 <li><code>TimeTrace.queryAudioSegments({`{ startTs, endTs, appIds }`})</code> — 需 <code>audio:read</code>（启用后宿主按需开启 WASAPI 多设备音频采集）</li>
-                <li><code>TimeTrace.getNowPlaying()</code> / <code>queryMediaPlays(...)</code> / <code>getMediaCovers(hashes)</code> / <code>getMediaTrackedApps()</code> / <code>setMediaTrackedApps(appKeys)</code> / <code>getMediaRetentionSettings()</code> / <code>setMediaRetentionSettings(...)</code> / <code>previewMediaCleanup(...)</code> / <code>runMediaCleanup(...)</code> — 需 <code>media:read</code>（仅读取白名单应用 SMTC 曲目与封面，支持单次曲目自动清理）</li>
+                <li><code>TimeTrace.getNowPlaying()</code> / <code>queryMediaPlays(...)</code> / <code>getMediaCovers(hashes)</code> / <code>getMediaTrackedApps()</code> / <code>getMediaRetentionSettings()</code> / <code>previewMediaCleanup(...)</code> — 需 <code>media:read</code>（仅读取白名单应用 SMTC 曲目与封面）</li>
+                <li><code>TimeTrace.setMediaTrackedApps(appKeys)</code> / <code>setMediaRetentionSettings(...)</code> / <code>runMediaCleanup(...)</code> — 需 <code>media:write</code>（修改白名单、保留策略与执行清理）</li>
                 <li><code>TimeTrace.storage.get()</code> / <code>set(data)</code> — 需 <code>storage</code>（独立保存至 plugin_data/）</li>
                 <li>声明 <code>"network"</code> 权限后，沙箱 CSP 额外放行 HTTPS 请求与外链图片/字体。</li>
                 <li>声明 <code>"libs": ["echarts"]</code> 可直接使用宿主注入的本地 <code>window.echarts</code>。</li>

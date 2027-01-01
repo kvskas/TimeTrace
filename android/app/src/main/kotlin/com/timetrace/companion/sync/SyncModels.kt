@@ -122,19 +122,3 @@ data class SyncCategoriesSnapshot(
     val categories: List<SyncCategoryItem> = emptyList(),
     val appCategories: List<SyncAppCategoryBinding> = emptyList()
 )
-
-data class SyncCreateCategoryItem(
-    val name: String,
-    val color: String
-)
-
-data class SyncCategoryAssignmentItem(
-    val appKey: String,
-    val categoryName: String,
-    val categoryColor: String? = null
-)
-
-data class SyncCategoryChangeRequest(
-    val createCategories: List<SyncCreateCategoryItem> = emptyList(),
-    val assignments: List<SyncCategoryAssignmentItem> = emptyList()
-)

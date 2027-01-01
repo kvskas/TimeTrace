@@ -33,14 +33,23 @@ const RPC_PERMISSION_MAP: Record<string, string | null> = {
   queryMediaPlays: "media:read",
   getMediaCovers: "media:read",
   getMediaTrackedApps: "media:read",
-  setMediaTrackedApps: "media:read",
+  setMediaTrackedApps: "media:write",
   getMediaRetentionSettings: "media:read",
-  setMediaRetentionSettings: "media:read",
+  setMediaRetentionSettings: "media:write",
   previewMediaCleanup: "media:read",
-  runMediaCleanup: "media:read",
+  runMediaCleanup: "media:write",
   "storage.get": "storage",
   "storage.set": "storage",
 };
+
+const DATA_READ_PERMISSIONS = [
+  "categories:read",
+  "apps:read",
+  "stats:read",
+  "segments:read",
+  "audio:read",
+  "media:read",
+];
 
 function generateToken(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -49,28 +58,50 @@ function generateToken(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+function generateScriptNonce(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let binary = "";
+  bytes.forEach((b) => {
+    binary += String.fromCharCode(b);
+  });
+  return btoa(binary);
+}
+
 function escapeClosingScript(js: string): string {
   return js.replace(/<\/script/gi, "<\\/script");
 }
 
-function buildCsp(hasNetworkPermission: boolean): string {
+function buildCsp(hasNetworkPermission: boolean, scriptNonce: string): string {
   if (hasNetworkPermission) {
     return [
       "default-src 'none'",
-      "script-src 'unsafe-inline'",
-      "style-src 'unsafe-inline'",
+      `script-src 'nonce-${scriptNonce}' https:`,
+      "style-src 'unsafe-inline' https:",
       "img-src data: blob: https:",
       "font-src data: https:",
       "connect-src https:",
+      "base-uri 'none'",
+      "object-src 'none'",
+      "form-action 'none'",
     ].join("; ");
   }
   return [
     "default-src 'none'",
-    "script-src 'unsafe-inline'",
+    `script-src 'nonce-${scriptNonce}'`,
     "style-src 'unsafe-inline'",
     "img-src data: blob:",
     "font-src data:",
     "connect-src 'none'",
+    "base-uri 'none'",
+    "object-src 'none'",
+    "form-action 'none'",
   ].join("; ");
 }
 
@@ -210,18 +241,75 @@ function buildBridgeScript(params: {
 })();`;
 }
 
-function injectIntoHtml(rawHtml: string, injection: string): string {
-  const headMatch = rawHtml.match(/<head[^>]*>/i);
-  if (headMatch && headMatch.index !== undefined) {
-    const insertPos = headMatch.index + headMatch[0].length;
-    return `${rawHtml.slice(0, insertPos)}\n${injection}\n${rawHtml.slice(insertPos)}`;
+function isExternalHttpUrl(raw: string | null): boolean {
+  if (!raw) return false;
+  const lower = raw.trim().toLowerCase();
+  return lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("//");
+}
+
+function buildSandboxedSrcDoc(params: {
+  rawHtml: string;
+  csp: string;
+  scriptNonce: string;
+  bridgeCode: string;
+  echartsCode: string | null;
+  hasNetworkPermission: boolean;
+}): string {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(params.rawHtml, "text/html");
+
+  // Remove any plugin-supplied CSP/refresh meta tags and base tags
+  doc.querySelectorAll("meta").forEach((meta) => {
+    const equiv = (meta.getAttribute("http-equiv") ?? "").trim().toLowerCase();
+    if (equiv === "content-security-policy" || equiv === "refresh") {
+      meta.remove();
+    }
+  });
+  doc.querySelectorAll("base").forEach((el) => el.remove());
+
+  if (!params.hasNetworkPermission) {
+    doc.querySelectorAll("script[src]").forEach((el) => el.remove());
+    doc.querySelectorAll("link[href]").forEach((el) => {
+      if (isExternalHttpUrl(el.getAttribute("href"))) {
+        el.remove();
+      }
+    });
   }
-  const htmlMatch = rawHtml.match(/<html[^>]*>/i);
-  if (htmlMatch && htmlMatch.index !== undefined) {
-    const insertPos = htmlMatch.index + htmlMatch[0].length;
-    return `${rawHtml.slice(0, insertPos)}\n<head>\n${injection}\n</head>\n${rawHtml.slice(insertPos)}`;
+
+  // Authorize legitimate bundled inline scripts with the per-load nonce
+  doc.querySelectorAll("script").forEach((el) => {
+    if (!el.hasAttribute("src")) {
+      el.setAttribute("nonce", params.scriptNonce);
+    }
+  });
+
+  const head = doc.head ?? doc.createElement("head");
+  if (!doc.head) {
+    doc.documentElement.insertBefore(head, doc.documentElement.firstChild);
   }
-  return `<!DOCTYPE html><html><head>${injection}</head><body>${rawHtml}</body></html>`;
+
+  const cspMeta = doc.createElement("meta");
+  cspMeta.setAttribute("http-equiv", "Content-Security-Policy");
+  cspMeta.setAttribute("content", params.csp);
+
+  const bridgeEl = doc.createElement("script");
+  bridgeEl.setAttribute("nonce", params.scriptNonce);
+  bridgeEl.textContent = escapeClosingScript(params.bridgeCode);
+
+  const nodesToPrepend: Node[] = [cspMeta, bridgeEl];
+  if (params.echartsCode) {
+    const echartsEl = doc.createElement("script");
+    echartsEl.setAttribute("nonce", params.scriptNonce);
+    echartsEl.textContent = escapeClosingScript(params.echartsCode);
+    nodesToPrepend.push(echartsEl);
+  }
+
+  const firstChild = head.firstChild;
+  for (const node of nodesToPrepend) {
+    head.insertBefore(node, firstChild);
+  }
+
+  return `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`;
 }
 
 export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: PluginFrameProps) {
@@ -234,25 +322,35 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
 
-  const token = useMemo(() => generateToken(), [plugin.id, reloadNonce]);
+  const { token, scriptNonce } = useMemo(
+    () => ({ token: generateToken(), scriptNonce: generateScriptNonce() }),
+    [plugin.id, reloadNonce]
+  );
 
+  const loadReqIdRef = useRef(0);
   const load = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const nextBundle = await api.loadPluginBundle(plugin.id);
+      if (reqId !== loadReqIdRef.current) return;
       if (nextBundle.libs.includes("echarts")) {
         const mod = await import("echarts/dist/echarts.min.js?raw");
+        if (reqId !== loadReqIdRef.current) return;
         setEchartsRaw(escapeClosingScript(mod.default));
       } else {
         setEchartsRaw(null);
       }
       setBundle(nextBundle);
     } catch (e) {
+      if (reqId !== loadReqIdRef.current) return;
       setBundle(null);
       setLoadError(String(e));
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [plugin.id]);
 
@@ -262,27 +360,27 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
 
   const srcDoc = useMemo(() => {
     if (!bundle) return "";
-    const csp = buildCsp(bundle.hasNetworkPermission);
-    const metaTag = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
-    const bridgeScript = `<script>${escapeClosingScript(
-      buildBridgeScript({
-        token,
-        pluginMeta: {
-          id: plugin.id,
-          name: plugin.name,
-          version: plugin.version,
-          permissions: bundle.permissions,
-          libs: bundle.libs,
-        },
-        initialTheme: isDarkRef.current ? "dark" : "light",
-      })
-    )}</script>`;
-    const echartsScript =
-      bundle.libs.includes("echarts") && echartsRaw
-        ? `<script>${echartsRaw}</script>`
-        : "";
-    return injectIntoHtml(bundle.html, `${metaTag}\n${bridgeScript}\n${echartsScript}`);
-  }, [bundle, echartsRaw, token, plugin.id, plugin.name, plugin.version]);
+    const csp = buildCsp(bundle.hasNetworkPermission, scriptNonce);
+    const bridgeCode = buildBridgeScript({
+      token,
+      pluginMeta: {
+        id: plugin.id,
+        name: plugin.name,
+        version: plugin.version,
+        permissions: bundle.permissions,
+        libs: bundle.libs,
+      },
+      initialTheme: isDarkRef.current ? "dark" : "light",
+    });
+    return buildSandboxedSrcDoc({
+      rawHtml: bundle.html,
+      csp,
+      scriptNonce,
+      bridgeCode,
+      echartsCode: bundle.libs.includes("echarts") && echartsRaw ? echartsRaw : null,
+      hasNetworkPermission: bundle.hasNetworkPermission,
+    });
+  }, [bundle, echartsRaw, token, scriptNonce, plugin.id, plugin.name, plugin.version]);
 
   // Push theme changes into sandboxed iframe
   useEffect(() => {
@@ -300,33 +398,41 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
     );
   }, [isDark, token, bundle]);
 
-  // Forward device sync & live now-playing events into sandboxed plugin iframe
+  // Forward device sync & live now-playing events into sandboxed plugin iframe (permission-gated)
   useEffect(() => {
     if (!bundle) return;
     let active = true;
+    const permSet = new Set(bundle.permissions);
+    const canReceiveDataUpdates = DATA_READ_PERMISSIONS.some((perm) => permSet.has(perm));
+    const canReceiveNowPlaying = permSet.has("media:read");
     const unlisteners: Array<() => void> = [];
-    void api.onDeviceSyncCompleted((payload) => {
-      const win = iframeRef.current?.contentWindow;
-      if (!win || !active) return;
-      win.postMessage(
-        { __timetrace: true, type: "event", token, name: "data-updated", payload },
-        "*"
-      );
-    }).then((u) => {
-      if (active) unlisteners.push(u);
-      else u();
-    });
-    void api.onNowPlayingUpdated((payload) => {
-      const win = iframeRef.current?.contentWindow;
-      if (!win || !active) return;
-      win.postMessage(
-        { __timetrace: true, type: "event", token, name: "now-playing-updated", payload },
-        "*"
-      );
-    }).then((u) => {
-      if (active) unlisteners.push(u);
-      else u();
-    });
+
+    if (canReceiveDataUpdates) {
+      void api.onDeviceSyncCompleted((payload) => {
+        const win = iframeRef.current?.contentWindow;
+        if (!win || !active) return;
+        win.postMessage(
+          { __timetrace: true, type: "event", token, name: "data-updated", payload },
+          "*"
+        );
+      }).then((u) => {
+        if (active) unlisteners.push(u);
+        else u();
+      });
+    }
+    if (canReceiveNowPlaying) {
+      void api.onNowPlayingUpdated((payload) => {
+        const win = iframeRef.current?.contentWindow;
+        if (!win || !active) return;
+        win.postMessage(
+          { __timetrace: true, type: "event", token, name: "now-playing-updated", payload },
+          "*"
+        );
+      }).then((u) => {
+        if (active) unlisteners.push(u);
+        else u();
+      });
+    }
     return () => {
       active = false;
       unlisteners.forEach((u) => u());
@@ -500,8 +606,8 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
           case "setMediaRetentionSettings": {
             const enabled = Boolean(p.enabled);
             const retentionDays = Number(p.retentionDays);
-            if (!Number.isFinite(retentionDays)) {
-              reply(false, "retentionDays 必须为数字");
+            if (!Number.isFinite(retentionDays) || retentionDays < 1 || retentionDays > 3650) {
+              reply(false, "retentionDays 必须为 1~3650 之间的数字");
               return;
             }
             reply(
@@ -523,6 +629,10 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
               typeof p.retentionDays === "number" && Number.isFinite(p.retentionDays)
                 ? Math.floor(p.retentionDays)
                 : null;
+            if (retentionDays !== null && (retentionDays < 1 || retentionDays > 3650)) {
+              reply(false, "retentionDays 必须为 1~3650 之间的数字");
+              return;
+            }
             reply(true, await api.runPluginMediaCleanup(retentionDays));
             break;
           }

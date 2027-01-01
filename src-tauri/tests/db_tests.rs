@@ -953,14 +953,14 @@ fn test_smtc_source_matching() {
         None
     );
 
-    // Unknown desktop AUMID may fall back when exactly 1 allowed player is outputting audio
+    // Unknown desktop AUMID must NOT fall back to single active audio app (Rule 5 removed)
     assert_eq!(
         match_smtc_source_to_allowed(
             "SomeGenericDesktopPlayer",
             &allowed,
             &["spotify.exe".to_string()]
         ),
-        Some("spotify.exe".to_string())
+        None
     );
     // Ambiguous (2 allowed players outputting audio) -> None
     assert_eq!(
@@ -1028,7 +1028,8 @@ fn test_music_stats_plugin_template_and_capabilities() {
     assert!(updated_main.contains("KNOWN_MUSIC_ANDROID_KEYS"));
     assert!(updated_main.contains("activityMatchMode"));
     let updated_manifest = fs::read_to_string(plugin_dir.join("manifest.json")).unwrap();
-    assert!(updated_manifest.contains("\"version\": \"1.2.0\""));
+    assert!(updated_manifest.contains("\"version\": \"1.3.1\""));
+    assert!(updated_manifest.contains("\"media:write\""));
     // User plugin_data must remain untouched
     assert_eq!(
         plugins::get_plugin_storage(&dir, "music-stats").unwrap(),
@@ -1621,7 +1622,7 @@ fn test_device_sync_import_idempotency_and_category_preservation() {
         .find(|a| a.app_key == "android:com.tencent.qqmusic")
         .unwrap();
     let ent_cat = db
-        .list_categories()
+        .list_categories_for_device(Some("android-xiaomi-1"))
         .unwrap()
         .into_iter()
         .find(|c| c.name == "娱乐")
@@ -1862,6 +1863,21 @@ fn test_lan_sync_http_endpoints() {
     assert!(np_active.cover_data_url.is_some());
     assert!(server.current_remote_now_playing(Some("other-device")).is_none());
 
+    let np_other_stop = serde_json::json!({
+        "deviceId": "android-other-2",
+        "packageName": "com.spotify.music",
+        "isPlaying": false
+    })
+    .to_string();
+    let (code_other_stop, _) =
+        http_call(port, "POST", "/api/v1/now-playing", Some(&token), &np_other_stop);
+    assert_eq!(code_other_stop, 200);
+    // Device B sending isPlaying=false MUST NOT clear Device A's active now-playing
+    assert_eq!(
+        server.current_remote_now_playing(None).unwrap().device_id.as_deref(),
+        Some("android-xiaomi-1")
+    );
+
     let np_stop = serde_json::json!({
         "deviceId": "android-xiaomi-1",
         "packageName": "com.tencent.qqmusic",
@@ -1888,17 +1904,37 @@ fn test_lan_sync_http_endpoints() {
         }]
     })
     .to_string();
-    let (code_cat_push, body_cat_push) =
+    let (code_cat_push, _) =
         http_call(port, "POST", "/api/v1/sync/categories/push", Some(&token), &cat_push);
-    assert_eq!(code_cat_push, 200);
-    assert!(body_cat_push.contains("通勤听歌"));
+    assert_eq!(code_cat_push, 405);
     let qq_app = db
         .list_apps(true)
         .unwrap()
         .into_iter()
         .find(|a| a.app_key == "android:com.tencent.qqmusic")
         .unwrap();
-    assert_eq!(qq_app.category_name, "通勤听歌");
+    assert_ne!(qq_app.category_name, "通勤听歌");
+
+    // Unauthorized request declaring 16 MB Content-Length MUST return 401 immediately without reading body
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(
+            b"POST /api/v1/sync/push HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 16777216\r\n\r\n",
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "expected immediate 401, got: {}",
+            resp
+        );
+    }
 
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
@@ -2083,6 +2119,8 @@ fn test_per_platform_isolated_categories_and_home_merge() {
         .collect();
     assert_eq!(music_slices.len(), 1);
     assert_eq!(music_slices[0].duration_seconds, 900);
+    assert!(music_slices[0].merged_category_ids.contains(&pc_music.id));
+    assert!(music_slices[0].merged_category_ids.contains(&android_music.id));
 
     // Deleting Android "音乐" must NOT affect Windows "音乐" or PC app
     db.delete_category(android_music.id).unwrap();
@@ -2203,4 +2241,229 @@ fn test_device_scoped_delete_and_reassign_range_and_csv_device_column() {
     assert!(csv_text.contains("Xiaomi 14"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_p0_security_and_migration_regressions() {
+    use std::net::IpAddr;
+    use timetrace_lib::bootstrap;
+    use timetrace_lib::models::{ConflictMode, MigrateMode};
+    use timetrace_lib::plugins;
+    use timetrace_lib::sync_server;
+
+    // P0-3: peer IP allowlist
+    let allowed = [
+        "127.0.0.1",
+        "10.0.0.5",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.31.10",
+        "169.254.1.2",
+        "::1",
+        "fd00::1",
+        "fe80::1",
+        "::ffff:192.168.1.5",
+    ];
+    for s in allowed {
+        let ip: IpAddr = s.parse().unwrap();
+        assert!(sync_server::is_allowed_sync_peer_ip(ip), "should allow {}", s);
+    }
+    let denied = [
+        "8.8.8.8",
+        "1.1.1.1",
+        "172.32.0.1",
+        "2001:4860:4860::8888",
+        "::ffff:8.8.8.8",
+    ];
+    for s in denied {
+        let ip: IpAddr = s.parse().unwrap();
+        assert!(!sync_server::is_allowed_sync_peer_ip(ip), "should deny {}", s);
+    }
+
+    // P0-2: bootstrap.json preserved when custom data_dir is unavailable
+    let boot_dir = temp_db_dir("p0_bootstrap_preserve");
+    fs::create_dir_all(&boot_dir).unwrap();
+    let blocker_file = boot_dir.join("not_a_dir");
+    fs::write(&blocker_file, "x").unwrap();
+    let impossible_dir = blocker_file.join("child");
+    let cfg_path = boot_dir.join("bootstrap.json");
+    let original_cfg = serde_json::json!({ "data_dir": impossible_dir.to_string_lossy() }).to_string();
+    fs::write(&cfg_path, &original_cfg).unwrap();
+    assert!(bootstrap::resolve_data_dir_with_default(&boot_dir).is_err());
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original_cfg);
+    let _ = fs::remove_dir_all(&boot_dir);
+
+    // P0-2: migrate_data_dir recursively copies plugins, plugin_data, media_covers, backups
+    let src_dir = temp_db_dir("p0_migrate_src");
+    let dst_dir = temp_db_dir("p0_migrate_dst");
+    let _ = fs::remove_dir_all(&dst_dir);
+    let db = Database::open(src_dir.clone()).unwrap();
+    fs::create_dir_all(src_dir.join("plugins/sample/sub")).unwrap();
+    fs::write(src_dir.join("plugins/sample/sub/a.js"), "console.log(1);").unwrap();
+    fs::create_dir_all(src_dir.join("plugin_data")).unwrap();
+    fs::write(src_dir.join("plugin_data/sample.json"), "{\"ok\":true}").unwrap();
+    fs::create_dir_all(src_dir.join("media_covers")).unwrap();
+    fs::write(src_dir.join("media_covers/c.bin"), "cover").unwrap();
+    fs::create_dir_all(src_dir.join("backups")).unwrap();
+    fs::write(src_dir.join("backups/b.db"), "backup").unwrap();
+
+    // Reject migrating into a subdirectory of current data_dir
+    let mig_boot_dir = temp_db_dir("p0_migrate_boot");
+    assert!(db
+        .migrate_data_dir_with_bootstrap_dir(
+            src_dir.join("nested"),
+            MigrateMode::Move,
+            Some(&mig_boot_dir),
+        )
+        .is_err());
+
+    db.migrate_data_dir_with_bootstrap_dir(
+        dst_dir.clone(),
+        MigrateMode::Move,
+        Some(&mig_boot_dir),
+    )
+    .unwrap();
+    let _ = fs::remove_dir_all(&mig_boot_dir);
+    assert!(dst_dir.join("plugins/sample/sub/a.js").is_file());
+    assert!(dst_dir.join("plugin_data/sample.json").is_file());
+    assert!(dst_dir.join("media_covers/c.bin").is_file());
+    assert!(dst_dir.join("backups/b.db").is_file());
+
+    // P0-4: CSPRNG 64-char hex sync tokens are distinct on reset
+    let t1 = db.get_or_create_sync_token().unwrap();
+    assert_eq!(t1.len(), 64);
+    assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+    let t2 = db.reset_sync_token().unwrap();
+    assert_eq!(t2.len(), 64);
+    assert_ne!(t1, t2);
+
+    // P0-5: DB-layer platform isolation guards
+    let (pc_app, _) = db.upsert_app("code.exe", "code.exe", "VS Code", None, None, 1000).unwrap();
+    db.insert_segment(pc_app, 1000, 1500).unwrap();
+    let payload = sample_xiaomi_sync_payload("", "");
+    db.import_device_sync_payload(&payload).unwrap();
+    let android_app = db.find_app_id_by_key("android:com.tencent.qqmusic").unwrap().unwrap();
+    let android_cat = db.list_categories_for_device(Some("android-xiaomi-1")).unwrap()[0].id;
+    let pc_cat = db.list_categories_for_device(Some("local")).unwrap()[0].id;
+
+    assert!(db.assign_app_category(&[pc_app], android_cat).is_err());
+    assert!(db.assign_app_category(&[android_app], pc_cat).is_err());
+    assert!(db.create_custom_app("跨端非法", android_cat, None, None, None).is_err());
+    assert!(db.add_manual_segment(android_app, 2000, 2500, None, ConflictMode::FillGaps).is_err());
+    let pc_segs = db.get_timeline_segments_for_device(0, 5000, Some("local")).unwrap();
+    assert!(db.reassign_segment(pc_segs[0].id, android_app).is_err());
+    assert!(db.reassign_range_for_device(1000, 1500, android_app, None, Some("local")).is_err());
+
+    // P0-10 & P0-11: plugin external resource stripping & builtin version auto-upgrade
+    let plug_dir = temp_db_dir("p0_plugins_sec");
+    let no_net = plug_dir.join("plugins/no-net");
+    fs::create_dir_all(&no_net).unwrap();
+    fs::write(
+        no_net.join("manifest.json"),
+        r#"{"id":"no-net","name":"NoNet","version":"1.0.0","entry":"index.html","permissions":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        no_net.join("index.html"),
+        r#"<html><head><link rel="stylesheet" href="https://evil.example/a.css"><script src="https://evil.example/a.js"></script></head><body>ok</body></html>"#,
+    )
+    .unwrap();
+    let bundle_no_net = plugins::load_plugin_bundle(&plug_dir, "no-net").unwrap();
+    assert!(!bundle_no_net.html.contains("evil.example"));
+
+    let with_net = plug_dir.join("plugins/with-net");
+    fs::create_dir_all(&with_net).unwrap();
+    fs::write(
+        with_net.join("manifest.json"),
+        r#"{"id":"with-net","name":"WithNet","version":"1.0.0","entry":"index.html","permissions":["network"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        with_net.join("index.html"),
+        r#"<html><head><link rel="stylesheet" href="https://ok.example/a.css"><script src="https://ok.example/a.js"></script></head><body>ok</body></html>"#,
+    )
+    .unwrap();
+    let bundle_with_net = plugins::load_plugin_bundle(&plug_dir, "with-net").unwrap();
+    assert!(bundle_with_net.html.contains("ok.example/a.css"));
+    assert!(bundle_with_net.html.contains("ok.example/a.js"));
+
+    // Built-in music-stats auto-upgrades 1.2.0 -> 1.3.1 with media:write while keeping plugin_data
+    let ms_dir = plug_dir.join("plugins/music-stats");
+    fs::create_dir_all(&ms_dir).unwrap();
+    fs::write(
+        ms_dir.join("manifest.json"),
+        r#"{"id":"music-stats","name":"音乐时间统计","version":"1.2.0","entry":"index.html","permissions":["media:read"]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(plug_dir.join("plugin_data")).unwrap();
+    fs::write(plug_dir.join("plugin_data/music-stats.json"), r#"{"keep":true}"#).unwrap();
+
+    let upgraded = plugins::sync_outdated_builtin_plugins(&plug_dir);
+    assert!(upgraded.contains(&"music-stats".to_string()));
+    let ms_manifest = fs::read_to_string(ms_dir.join("manifest.json")).unwrap();
+    assert!(ms_manifest.contains("\"1.3.1\""));
+    assert!(ms_manifest.contains("\"media:write\""));
+    assert_eq!(
+        fs::read_to_string(plug_dir.join("plugin_data/music-stats.json")).unwrap(),
+        r#"{"keep":true}"#
+    );
+
+    // P1-F7: user-modified built-in plugin with matching baseline marker must NOT be auto-overwritten
+    let mod_dir = temp_db_dir("p1_plugin_protect");
+    plugins::install_builtin_template(&mod_dir, "game-stats", true).unwrap();
+    let gs_dir = mod_dir.join("plugins/game-stats");
+    let gs_old_manifest = fs::read_to_string(gs_dir.join("manifest.json"))
+        .unwrap()
+        .replace("\"1.1.0\"", "\"1.0.0\"");
+    fs::write(gs_dir.join("manifest.json"), &gs_old_manifest).unwrap();
+    let gs_marker = fs::read_to_string(gs_dir.join(".builtin-hashes.json"))
+        .unwrap()
+        .replace("\"1.1.0\"", "\"1.0.0\"");
+    fs::write(gs_dir.join(".builtin-hashes.json"), &gs_marker).unwrap();
+    fs::write(gs_dir.join("main.js"), "// user custom edit").unwrap();
+    assert!(plugins::sync_outdated_builtin_plugins(&mod_dir).is_empty());
+    assert_eq!(
+        fs::read_to_string(gs_dir.join("main.js")).unwrap(),
+        "// user custom edit"
+    );
+    let _ = fs::remove_dir_all(&mod_dir);
+
+    // P1-R7: deleted remote segment tombstone prevents resurrection on re-sync
+    let tomb_dir = temp_db_dir("p1_tombstone");
+    let tomb_db = Database::open(tomb_dir.clone()).unwrap();
+    let tomb_payload = sample_xiaomi_sync_payload("", "");
+    let r_first = tomb_db.import_device_sync_payload(&tomb_payload).unwrap();
+    assert_eq!(r_first.inserted_usage_segments, 2);
+    let remote_segs = tomb_db
+        .get_timeline_segments_for_device(0, 5000, Some("android-xiaomi-1"))
+        .unwrap();
+    tomb_db.delete_single_segment(remote_segs[0].id).unwrap();
+    let r_resync = tomb_db.import_device_sync_payload(&tomb_payload).unwrap();
+    assert_eq!(r_resync.inserted_usage_segments, 0);
+    assert_eq!(
+        tomb_db
+            .get_timeline_segments_for_device(0, 5000, Some("android-xiaomi-1"))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // P1-R5: export_sqlite_backup and export_csv reject overwriting live DB
+    assert!(tomb_db
+        .export_sqlite_backup(&tomb_dir.join("timetrace.db"))
+        .is_err());
+    assert!(tomb_db.export_csv(&tomb_dir.join("timetrace.db"), None, None).is_err());
+
+    // P1-A5: corrupted >128 KiB PNG is rejected by save_cover_bytes
+    let mut bad_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    bad_png.resize(140 * 1024, 0xAA);
+    assert_eq!(
+        timetrace_lib::media_covers::save_cover_bytes(&tomb_dir, &bad_png).unwrap(),
+        None
+    );
+    let _ = fs::remove_dir_all(&tomb_dir);
+
+    let _ = fs::remove_dir_all(&src_dir);
+    let _ = fs::remove_dir_all(&dst_dir);
+    let _ = fs::remove_dir_all(&plug_dir);
 }

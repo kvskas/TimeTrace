@@ -113,6 +113,7 @@ pub fn list_apps(
     include_ignored: Option<bool>,
     device_id: Option<String>,
 ) -> Result<Vec<AppInfo>, String> {
+    state.tracker.flush_now();
     state
         .db
         .list_apps_for_device(include_ignored.unwrap_or(true), device_id.as_deref())
@@ -145,7 +146,7 @@ pub fn set_app_ignored(
 ) -> Result<(), String> {
     state.db.set_app_ignored(app_id, ignored)?;
     if ignored {
-        state.tracker.flush_now();
+        state.tracker.flush_and_detach_active();
     }
     Ok(())
 }
@@ -156,7 +157,7 @@ pub fn add_ignored_app_by_key(
     exe_or_key: String,
 ) -> Result<i64, String> {
     let id = state.db.add_ignored_app_by_key(&exe_or_key)?;
-    state.tracker.flush_now();
+    state.tracker.flush_and_detach_active();
     Ok(id)
 }
 
@@ -435,22 +436,42 @@ pub fn check_target_data_dir(
 
 #[tauri::command]
 pub fn migrate_data_dir(
+    app: AppHandle,
     state: State<'_, AppState>,
     target_dir: String,
     mode: MigrateMode,
 ) -> Result<String, String> {
+    let prev_sync = state.sync_server.running_config();
+    let is_load_existing = matches!(mode, MigrateMode::LoadExisting);
+    state.sync_server.stop();
+    state.sync_server.clear_remote_now_playing();
     state.tracker.begin_migration_pause();
     let res = state.db.migrate_data_dir(PathBuf::from(target_dir), mode);
     state.tracker.end_migration_pause();
 
     if res.is_ok() {
-        // Reload idle threshold and plugin tracking flags from potentially newly loaded database
+        // Reload idle threshold, tray visibility, and plugin tracking flags from newly loaded database
         if let Ok(settings) = state.db.get_settings(autostart::is_autostart_enabled()) {
             state
                 .tracker
                 .set_idle_threshold_minutes(settings.idle_threshold_minutes);
+            if let Some(tray) = app.tray_by_id("main-tray") {
+                let _ = tray.set_visible(settings.show_tray_icon);
+            }
         }
         sync_plugin_tracking_state(&state.db, &state.tracker);
+
+        let should_restart_sync = state.db.get_lan_sync_auto_start().unwrap_or(false)
+            || (!is_load_existing && prev_sync.is_some());
+        if should_restart_sync {
+            let port = prev_sync.as_ref().map(|(p, _)| *p);
+            let ip = prev_sync.as_ref().and_then(|(_, ip)| ip.clone());
+            if let Err(err) = state.sync_server.start(port, ip) {
+                log::warn!("Restart LAN sync server after migration failed: {}", err);
+            }
+        }
+    } else if let Some((port, ip)) = prev_sync {
+        let _ = state.sync_server.start(Some(port), ip);
     }
     res
 }
@@ -507,6 +528,9 @@ pub fn restore_backup(
     state: State<'_, AppState>,
     file_name: String,
 ) -> Result<RestoreBackupResult, String> {
+    let prev_sync = state.sync_server.running_config();
+    state.sync_server.stop();
+    state.sync_server.clear_remote_now_playing();
     state.tracker.begin_migration_pause();
     let res = state.db.restore_from_backup(&file_name);
     state.tracker.end_migration_pause();
@@ -521,6 +545,16 @@ pub fn restore_backup(
             }
         }
         sync_plugin_tracking_state(&state.db, &state.tracker);
+
+        if state.db.get_lan_sync_auto_start().unwrap_or(false) {
+            let port = prev_sync.as_ref().map(|(p, _)| *p);
+            let ip = prev_sync.as_ref().and_then(|(_, ip)| ip.clone());
+            if let Err(err) = state.sync_server.start(port, ip) {
+                log::warn!("Restart LAN sync server after backup restore failed: {}", err);
+            }
+        }
+    } else if let Some((port, ip)) = prev_sync {
+        let _ = state.sync_server.start(Some(port), ip);
     }
     res
 }
@@ -635,6 +669,13 @@ pub fn load_plugin_bundle(
     state: State<'_, AppState>,
     plugin_id: String,
 ) -> Result<PluginBundle, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_plugin_enabled_with_permission(
+        &state.db.data_dir(),
+        &enabled,
+        &plugin_id,
+        None,
+    )?;
     plugins::load_plugin_bundle(&state.db.data_dir(), &plugin_id)
 }
 
@@ -643,6 +684,13 @@ pub fn get_plugin_storage(
     state: State<'_, AppState>,
     plugin_id: String,
 ) -> Result<serde_json::Value, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_plugin_enabled_with_permission(
+        &state.db.data_dir(),
+        &enabled,
+        &plugin_id,
+        Some("storage"),
+    )?;
     plugins::get_plugin_storage(&state.db.data_dir(), &plugin_id)
 }
 
@@ -652,6 +700,13 @@ pub fn set_plugin_storage(
     plugin_id: String,
     data: serde_json::Value,
 ) -> Result<(), String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_plugin_enabled_with_permission(
+        &state.db.data_dir(),
+        &enabled,
+        &plugin_id,
+        Some("storage"),
+    )?;
     plugins::set_plugin_storage(&state.db.data_dir(), &plugin_id, &data)
 }
 
@@ -663,6 +718,12 @@ pub fn query_plugin_segments(
     app_ids: Option<Vec<i64>>,
     device_id: Option<String>,
 ) -> Result<Vec<PluginSegment>, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled,
+        "segments:read",
+    )?;
     state.tracker.flush_now();
     state.db.query_segments_for_device(
         start_ts,
@@ -680,6 +741,12 @@ pub fn query_plugin_audio_segments(
     app_ids: Option<Vec<i64>>,
     device_id: Option<String>,
 ) -> Result<Vec<PluginAudioSegment>, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled,
+        "audio:read",
+    )?;
     state.tracker.flush_now();
     state.db.query_audio_segments_for_device(
         start_ts,
@@ -694,6 +761,12 @@ pub fn get_plugin_now_playing(
     state: State<'_, AppState>,
     device_id: Option<String>,
 ) -> Result<Option<NowPlayingInfo>, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled,
+        "media:read",
+    )?;
     let filter = device_id
         .as_deref()
         .map(str::trim)
@@ -719,6 +792,12 @@ pub fn query_plugin_media_plays(
     app_ids: Option<Vec<i64>>,
     device_id: Option<String>,
 ) -> Result<Vec<PluginMediaPlay>, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled,
+        "media:read",
+    )?;
     state.tracker.flush_now();
     state.db.query_media_plays_for_device(
         start_ts,
@@ -733,6 +812,12 @@ pub fn get_plugin_media_covers(
     state: State<'_, AppState>,
     hashes: Vec<String>,
 ) -> Result<HashMap<String, String>, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled,
+        "media:read",
+    )?;
     Ok(media_covers::load_covers_as_data_urls(
         &state.db.data_dir(),
         &hashes,
@@ -741,6 +826,12 @@ pub fn get_plugin_media_covers(
 
 #[tauri::command]
 pub fn get_plugin_media_tracked_apps(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled,
+        "media:read",
+    )?;
     let mut keys: Vec<String> = state
         .db
         .get_media_tracked_app_keys()?
@@ -755,6 +846,12 @@ pub fn set_plugin_media_tracked_apps(
     state: State<'_, AppState>,
     app_keys: Vec<String>,
 ) -> Result<Vec<String>, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled,
+        "media:write",
+    )?;
     let saved = state.db.set_media_tracked_app_keys(&app_keys)?;
     state
         .tracker
@@ -766,6 +863,12 @@ pub fn set_plugin_media_tracked_apps(
 pub fn get_plugin_media_retention_settings(
     state: State<'_, AppState>,
 ) -> Result<MediaRetentionSettings, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled,
+        "media:read",
+    )?;
     state.db.get_media_retention_settings()
 }
 
@@ -775,6 +878,12 @@ pub fn set_plugin_media_retention_settings(
     enabled: bool,
     retention_days: u32,
 ) -> Result<MediaRetentionSettings, String> {
+    let enabled_plugins = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled_plugins,
+        "media:write",
+    )?;
     state
         .db
         .set_media_retention_settings(enabled, retention_days)
@@ -785,16 +894,28 @@ pub fn preview_plugin_media_cleanup(
     state: State<'_, AppState>,
     retention_days: Option<u32>,
 ) -> Result<MediaCleanupPreview, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled,
+        "media:read",
+    )?;
     state.tracker.flush_now();
     let days = match retention_days {
         Some(d) => d,
         None => state.db.get_media_retention_settings()?.retention_days,
     };
-    let active_cover = state.tracker.active_cover_hash();
-    state.db.preview_media_cleanup(
+    let mut protected = Vec::new();
+    if let Some(c) = state.tracker.active_cover_hash() {
+        protected.push(c);
+    }
+    if let Some(c) = state.sync_server.active_cover_hash() {
+        protected.push(c);
+    }
+    state.db.preview_media_cleanup_with_protected(
         chrono::Utc::now().timestamp(),
         days,
-        active_cover.as_deref(),
+        &protected,
     )
 }
 
@@ -803,16 +924,28 @@ pub fn run_plugin_media_cleanup(
     state: State<'_, AppState>,
     retention_days: Option<u32>,
 ) -> Result<MediaCleanupResult, String> {
+    let enabled = state.db.get_enabled_plugins()?;
+    plugins::ensure_any_enabled_plugin_has_permission(
+        &state.db.data_dir(),
+        &enabled,
+        "media:write",
+    )?;
     state.tracker.flush_now();
     let days = match retention_days {
         Some(d) => d,
         None => state.db.get_media_retention_settings()?.retention_days,
     };
-    let active_cover = state.tracker.active_cover_hash();
-    state.db.execute_media_cleanup(
+    let mut protected = Vec::new();
+    if let Some(c) = state.tracker.active_cover_hash() {
+        protected.push(c);
+    }
+    if let Some(c) = state.sync_server.active_cover_hash() {
+        protected.push(c);
+    }
+    state.db.execute_media_cleanup_with_protected(
         chrono::Utc::now().timestamp(),
         days,
-        active_cover.as_deref(),
+        &protected,
     )
 }
 
@@ -851,7 +984,9 @@ pub fn rename_device(
 #[tauri::command]
 pub fn delete_device_data(state: State<'_, AppState>, device_id: String) -> Result<(), String> {
     state.tracker.flush_now();
-    state.db.delete_device_data(&device_id)
+    state.db.delete_device_data(&device_id)?;
+    state.sync_server.clear_remote_now_playing_for_device(&device_id);
+    Ok(())
 }
 
 #[tauri::command]

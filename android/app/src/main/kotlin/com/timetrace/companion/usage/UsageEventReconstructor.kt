@@ -5,7 +5,8 @@ import com.timetrace.companion.media.CoverHash
 data class RawUsageEvent(
     val packageName: String,
     val eventType: Int,
-    val timestampMs: Long
+    val timestampMs: Long,
+    val className: String = ""
 )
 
 data class ReconstructedSegment(
@@ -67,6 +68,7 @@ object UsageEventReconstructor {
         var openPkg: String? = initialOpenPkg?.takeIf { it.isNotBlank() && initialOpenStartMs > 0L }
         var openStartMs: Long = if (openPkg != null) initialOpenStartMs else 0L
         var maxTsMs = if (openPkg != null) openStartMs else 0L
+        val activeComponents = LinkedHashSet<String>()
 
         val segments = mutableListOf<ReconstructedSegment>()
 
@@ -81,7 +83,7 @@ object UsageEventReconstructor {
                 ReconstructedSegment(
                     remoteUid = uid,
                     packageName = pkg,
-                    appKey = "android:$pkg",
+                    appKey = "android:${pkg.trim().lowercase(java.util.Locale.ROOT)}",
                     startTs = startTs,
                     endTs = endTs
                 )
@@ -92,12 +94,14 @@ object UsageEventReconstructor {
             if (ev.timestampMs > maxTsMs) {
                 maxTsMs = ev.timestampMs
             }
+            val cls = ev.className.trim()
             when (ev.eventType) {
                 EVENT_ACTIVITY_RESUMED -> {
                     val pkg = ev.packageName.trim()
                     if (pkg.isEmpty()) continue
                     if (openPkg == pkg) {
                         // Intra-app Activity transition or overlap re-read: preserve open start.
+                        if (cls.isNotEmpty()) activeComponents.add(cls)
                         continue
                     }
                     if (openPkg != null && openStartMs > 0L) {
@@ -105,14 +109,24 @@ object UsageEventReconstructor {
                     }
                     openPkg = pkg
                     openStartMs = ev.timestampMs
+                    activeComponents.clear()
+                    if (cls.isNotEmpty()) activeComponents.add(cls)
                 }
 
                 EVENT_ACTIVITY_PAUSED, EVENT_ACTIVITY_STOPPED -> {
                     val pkg = ev.packageName.trim()
                     if (openPkg != null && openPkg == pkg) {
+                        if (cls.isNotEmpty() && activeComponents.isNotEmpty()) {
+                            activeComponents.remove(cls)
+                            if (activeComponents.isNotEmpty()) {
+                                // Another Activity of the same package is still resumed.
+                                continue
+                            }
+                        }
                         emitIfValid(openPkg!!, openStartMs, ev.timestampMs)
                         openPkg = null
                         openStartMs = 0L
+                        activeComponents.clear()
                     }
                 }
 
@@ -121,6 +135,7 @@ object UsageEventReconstructor {
                         emitIfValid(openPkg!!, openStartMs, ev.timestampMs)
                         openPkg = null
                         openStartMs = 0L
+                        activeComponents.clear()
                     }
                 }
             }

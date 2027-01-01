@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Edit3,
@@ -64,7 +64,9 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
   const [editingAliasAppId, setEditingAliasAppId] = useState<number | null>(null);
   const [aliasDraft, setAliasDraft] = useState("");
 
+  const loadReqIdRef = useRef(0);
   const loadData = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
     setLoading(true);
     try {
       const [catList, appList, devList] = await Promise.all([
@@ -72,21 +74,22 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
         api.listApps(true, selectedDeviceId),
         api.listDevices(),
       ]);
+      if (reqId !== loadReqIdRef.current) return;
       setCategories(catList);
       setApps(appList);
       setDevices(devList);
       if (selectedDeviceId !== "all" && !devList.some((d) => d.id === selectedDeviceId)) {
         setSelectedDeviceId("all");
       }
-      if (catList.length > 0 && !catList.some((c) => c.id === batchTargetCatId)) {
-        setBatchTargetCatId(catList[0].id);
-      }
     } catch (err) {
+      if (reqId !== loadReqIdRef.current) return;
       onNotify(`加载分类数据失败: ${String(err)}`, "error");
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoading(false);
+      }
     }
-  }, [batchTargetCatId, onNotify, selectedDeviceId]);
+  }, [onNotify, selectedDeviceId]);
 
   useEffect(() => {
     void loadData();
@@ -299,13 +302,11 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
     [batchSinglePlatform, categories],
   );
   useEffect(() => {
-    if (
-      batchPlatformCategories.length > 0 &&
-      !batchPlatformCategories.some((c) => c.id === batchTargetCatId)
-    ) {
-      setBatchTargetCatId(batchPlatformCategories[0].id);
+    const pool = batchPlatformCategories.length > 0 ? batchPlatformCategories : categories;
+    if (pool.length > 0 && !pool.some((c) => c.id === batchTargetCatId)) {
+      setBatchTargetCatId(pool[0].id);
     }
-  }, [batchPlatformCategories, batchTargetCatId]);
+  }, [batchPlatformCategories, categories, batchTargetCatId]);
 
   const handleToggleIgnore = async (app: AppInfo) => {
     const nextIgnored = !app.isIgnored;

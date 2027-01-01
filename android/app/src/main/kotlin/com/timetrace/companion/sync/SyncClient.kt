@@ -3,6 +3,7 @@ package com.timetrace.companion.sync
 import com.google.gson.Gson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -136,33 +137,18 @@ class SyncClient(
         }
     }
 
-    suspend fun pushCategoryChanges(
-        host: String,
-        port: Int,
-        token: String,
-        change: SyncCategoryChangeRequest
-    ): Result<SyncCategoriesSnapshot> = withContext(Dispatchers.IO) {
-        runCatching {
-            val payloadJson = gson.toJson(change)
-            val req = Request.Builder()
-                .url(buildUrl(host, port, "/api/v1/sync/categories/push"))
-                .header("Authorization", "Bearer ${token.trim()}")
-                .post(payloadJson.toRequestBody(jsonMediaType))
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw IOException(extractError(resp.code, bodyStr))
-                }
-                gson.fromJson(bodyStr, SyncCategoriesSnapshot::class.java)
-                    ?: SyncCategoriesSnapshot()
-            }
+    private fun buildUrl(host: String, port: Int, path: String): HttpUrl {
+        val validHost = LanAddressValidator.normalizeAndValidateHost(host)
+            ?: throw IOException("仅允许连接局域网私网 IP 或本机回环地址（127.0.0.1 / ::1）")
+        if (port !in 1..65535) {
+            throw IOException("无效端口号：$port")
         }
-    }
-
-    private fun buildUrl(host: String, port: Int, path: String): String {
-        val cleanHost = host.trim().removePrefix("http://").removePrefix("https://").trimEnd('/')
-        return "http://$cleanHost:$port$path"
+        return HttpUrl.Builder()
+            .scheme("http")
+            .host(validHost)
+            .port(port)
+            .addPathSegments(path.trimStart('/'))
+            .build()
     }
 
     private fun extractError(code: Int, bodyStr: String): String {

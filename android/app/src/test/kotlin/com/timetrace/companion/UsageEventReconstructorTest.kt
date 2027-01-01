@@ -79,4 +79,31 @@ class UsageEventReconstructorTest {
         assertEquals(2120L, pass2.segments[1].endTs)
         assertNull(pass2.openPkg)
     }
+
+    @Test
+    fun lowercasesMixedCasePackageNameInAppKey() {
+        val events = listOf(
+            RawUsageEvent("com.Example.App", UsageEventReconstructor.EVENT_ACTIVITY_RESUMED, 1_000_000L),
+            RawUsageEvent("com.Example.App", UsageEventReconstructor.EVENT_ACTIVITY_PAUSED, 1_010_000L)
+        )
+        val out = UsageEventReconstructor.reconstruct(events)
+        assertEquals(1, out.segments.size)
+        assertEquals("android:com.example.app", out.segments[0].appKey)
+    }
+
+    @Test
+    fun keepsAppSessionOpenDuringMultiActivityTransitions() {
+        val events = listOf(
+            RawUsageEvent("com.example.reader", UsageEventReconstructor.EVENT_ACTIVITY_RESUMED, 1_000_000L, "MainActivity"),
+            RawUsageEvent("com.example.reader", UsageEventReconstructor.EVENT_ACTIVITY_RESUMED, 1_010_000L, "DetailActivity"),
+            RawUsageEvent("com.example.reader", UsageEventReconstructor.EVENT_ACTIVITY_PAUSED, 1_010_500L, "MainActivity"),
+            RawUsageEvent("com.example.reader", UsageEventReconstructor.EVENT_ACTIVITY_STOPPED, 1_011_000L, "MainActivity"),
+            RawUsageEvent("com.example.reader", UsageEventReconstructor.EVENT_ACTIVITY_PAUSED, 1_060_000L, "DetailActivity")
+        )
+        val out = UsageEventReconstructor.reconstruct(events)
+        assertEquals(1, out.segments.size)
+        assertEquals(1000L, out.segments[0].startTs)
+        assertEquals(1060L, out.segments[0].endTs)
+        assertNull(out.openPkg)
+    }
 }

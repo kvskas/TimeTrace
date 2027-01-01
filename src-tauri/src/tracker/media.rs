@@ -1,18 +1,5 @@
 use std::collections::HashSet;
 
-const KNOWN_BROWSER_TOKENS: &[&str] = &[
-    "chrome",
-    "msedge",
-    "edge",
-    "firefox",
-    "brave",
-    "opera",
-    "vivaldi",
-    "arc",
-    "waterfox",
-    "librewolf",
-];
-
 /// Known `(aumid_substring, app_key_stem_substring)` pairs for desktop music players.
 const KNOWN_PLAYER_ALIASES: &[(&str, &str)] = &[
     ("spotify", "spotify"),
@@ -66,30 +53,12 @@ fn key_stem_alnum(app_key: &str) -> String {
     normalize_alnum(stripped)
 }
 
-fn is_browser_source(source_lower: &str) -> bool {
-    let norm = normalize_alnum(source_lower);
-    KNOWN_BROWSER_TOKENS.iter().any(|tok| {
-        if *tok == "arc" {
-            // Avoid matching "search" / "archive"
-            source_lower == "arc"
-                || source_lower == "arc.exe"
-                || source_lower.contains("thebrowser.arc")
-                || source_lower.contains("\\arc.exe")
-                || source_lower.contains("/arc.exe")
-        } else if *tok == "edge" {
-            source_lower.contains("msedge") || source_lower.contains("microsoftedge")
-        } else {
-            norm.contains(tok)
-        }
-    })
-}
-
 /// Match an SMTC `SourceAppUserModelId` against the user's configured music-pool allowlist.
 /// Returns `Some(matched_app_key)` strictly if allowed; otherwise `None`.
 pub fn match_smtc_source_to_allowed(
     source_app_id: &str,
     allowed_app_keys: &HashSet<String>,
-    active_audio_app_keys: &[String],
+    _active_audio_app_keys: &[String],
 ) -> Option<String> {
     if allowed_app_keys.is_empty() {
         return None;
@@ -149,24 +118,7 @@ pub fn match_smtc_source_to_allowed(
         }
     }
 
-    // 5. Single active allowed audio app fallback (never used for known browsers)
-    if !is_browser_source(&source_lower) {
-        let mut unique_allowed_audio: Vec<String> = Vec::new();
-        for ak in active_audio_app_keys {
-            let ak_lower = ak.to_lowercase();
-            if allowed_app_keys.iter().any(|k| k.to_lowercase() == ak_lower)
-                && !unique_allowed_audio
-                    .iter()
-                    .any(|x| x.to_lowercase() == ak_lower)
-            {
-                unique_allowed_audio.push(ak.clone());
-            }
-        }
-        if unique_allowed_audio.len() == 1 {
-            return unique_allowed_audio.into_iter().next();
-        }
-    }
-
+    // Strict matching only: no fallback to single active audio app to prevent cross-app title leaks.
     None
 }
 
@@ -180,8 +132,34 @@ pub fn build_track_signature(app_key: &str, title: &str, artist: &str, album: &s
     )
 }
 
+#[cfg(windows)]
+const WINRT_ASYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(windows)]
+fn await_async_op<T: windows::core::RuntimeType>(
+    op: &windows::Foundation::IAsyncOperation<T>,
+    timeout: std::time::Duration,
+) -> Option<T> {
+    use windows::Foundation::AsyncStatus;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match op.Status().ok()? {
+            AsyncStatus::Completed => return op.GetResults().ok(),
+            AsyncStatus::Error | AsyncStatus::Canceled => return None,
+            AsyncStatus::Started => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = op.Cancel();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Poll Windows SMTC for an actively playing session belonging strictly to `allowed_app_keys`.
-/// Must be called on an MTA thread (the tracker worker thread).
+/// Must be called on an MTA thread initialized by `tracker_loop`.
 #[cfg(windows)]
 pub fn poll_smtc_playing_session(
     allowed_app_keys: &HashSet<String>,
@@ -193,19 +171,14 @@ pub fn poll_smtc_playing_session(
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
     };
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
     if allowed_app_keys.is_empty() {
         return None;
     }
 
-    let (session, source_app_id, matched_app_key) = unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
-        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-            .ok()?
-            .get()
-            .ok()?;
+    let (session, source_app_id, matched_app_key) = {
+        let req = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?;
+        let manager = await_async_op(&req, WINRT_ASYNC_TIMEOUT)?;
 
         // Check current session first, then scan all sessions.
         let mut chosen: Option<(GlobalSystemMediaTransportControlsSession, String, String)> =
@@ -240,7 +213,8 @@ pub fn poll_smtc_playing_session(
     };
 
     // Only read media properties AFTER verifying the session belongs to allowed_app_keys
-    let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+    let props_op = session.TryGetMediaPropertiesAsync().ok()?;
+    let props = await_async_op(&props_op, WINRT_ASYNC_TIMEOUT)?;
     let title = props
         .Title()
         .ok()
@@ -310,14 +284,23 @@ fn read_thumbnail_bytes(
     use windows::Storage::Streams::{DataReader, IInputStream};
 
     let thumb_ref = props.Thumbnail().ok()?;
-    let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
+    let stream_op = thumb_ref.OpenReadAsync().ok()?;
+    let stream = await_async_op(&stream_op, WINRT_ASYNC_TIMEOUT)?;
     let size = stream.Size().ok()?;
     if size == 0 || size > 4 * 1024 * 1024 {
         return None;
     }
     let input_stream: IInputStream = stream.cast().ok()?;
     let reader = DataReader::CreateDataReader(&input_stream).ok()?;
-    let loaded = reader.LoadAsync(size as u32).ok()?.get().ok()?;
+    let load_op: windows::Foundation::IAsyncOperation<u32> =
+        reader.LoadAsync(size as u32).ok()?.cast().ok()?;
+    let loaded = match await_async_op(&load_op, WINRT_ASYNC_TIMEOUT) {
+        Some(n) => n,
+        None => {
+            let _ = reader.Close();
+            return None;
+        }
+    };
     if loaded == 0 {
         let _ = reader.Close();
         return None;

@@ -3,11 +3,19 @@ package com.timetrace.companion.data.prefs
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import com.timetrace.companion.media.MusicWhitelistDefaults
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.security.KeyStore
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 data class AppPrefsState(
     val deviceId: String,
@@ -32,6 +40,7 @@ data class AppPrefsState(
 }
 
 class AppPreferences(context: Context) {
+    private val prefsLock = Any()
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -41,7 +50,7 @@ class AppPreferences(context: Context) {
     val current: AppPrefsState
         get() = _state.value
 
-    private fun loadState(): AppPrefsState {
+    private fun loadState(): AppPrefsState = synchronized(prefsLock) {
         var deviceId = prefs.getString(KEY_DEVICE_ID, null)?.trim().orEmpty()
         if (deviceId.isEmpty() || deviceId == "local" || deviceId == "all") {
             deviceId = "android-${UUID.randomUUID()}"
@@ -59,6 +68,23 @@ class AppPreferences(context: Context) {
             MusicWhitelistDefaults.DEFAULT_ENABLED_PACKAGES
         }
 
+        val encToken = prefs.getString(KEY_PAIRED_TOKEN_ENC, null)?.takeIf { it.isNotBlank() }
+        val token = if (encToken != null) {
+            TokenCipher.decrypt(encToken)?.takeIf { it.isNotBlank() }
+        } else {
+            val legacyPlain = prefs.getString(KEY_PAIRED_TOKEN, null)?.takeIf { it.isNotBlank() }
+            if (legacyPlain != null) {
+                val migratedEnc = TokenCipher.encrypt(legacyPlain)
+                if (migratedEnc != null) {
+                    prefs.edit()
+                        .putString(KEY_PAIRED_TOKEN_ENC, migratedEnc)
+                        .remove(KEY_PAIRED_TOKEN)
+                        .apply()
+                }
+            }
+            legacyPlain
+        }
+
         return AppPrefsState(
             deviceId = deviceId,
             deviceName = deviceName,
@@ -67,7 +93,7 @@ class AppPreferences(context: Context) {
             pairedPort = prefs.getInt(KEY_PAIRED_PORT, DEFAULT_SYNC_PORT).let {
                 if (it in 1..65535) it else DEFAULT_SYNC_PORT
             },
-            pairedToken = prefs.getString(KEY_PAIRED_TOKEN, null)?.takeIf { it.isNotBlank() },
+            pairedToken = token,
             pairedPcName = prefs.getString(KEY_PAIRED_PC_NAME, null)?.takeIf { it.isNotBlank() },
             lastSyncTs = prefs.getLong(KEY_LAST_SYNC_TS, 0L).takeIf { it > 0L },
             lastSyncSummary = prefs.getString(KEY_LAST_SYNC_SUMMARY, null)?.takeIf { it.isNotBlank() },
@@ -82,8 +108,10 @@ class AppPreferences(context: Context) {
     }
 
     private fun update(block: SharedPreferences.Editor.() -> Unit) {
-        prefs.edit().apply(block).apply()
-        _state.value = loadState()
+        synchronized(prefsLock) {
+            prefs.edit().apply(block).apply()
+            _state.value = loadState()
+        }
     }
 
     fun setDeviceName(name: String) {
@@ -93,10 +121,18 @@ class AppPreferences(context: Context) {
     }
 
     fun savePairing(host: String, port: Int, token: String, pcName: String?) {
+        val cleanToken = token.trim()
         update {
             putString(KEY_PAIRED_HOST, host.trim())
             putInt(KEY_PAIRED_PORT, port)
-            putString(KEY_PAIRED_TOKEN, token.trim())
+            val encrypted = TokenCipher.encrypt(cleanToken)
+            if (encrypted != null) {
+                putString(KEY_PAIRED_TOKEN_ENC, encrypted)
+                remove(KEY_PAIRED_TOKEN)
+            } else {
+                putString(KEY_PAIRED_TOKEN, cleanToken)
+                remove(KEY_PAIRED_TOKEN_ENC)
+            }
             if (!pcName.isNullOrBlank()) {
                 putString(KEY_PAIRED_PC_NAME, pcName.trim())
             }
@@ -117,6 +153,7 @@ class AppPreferences(context: Context) {
         update {
             remove(KEY_PAIRED_HOST)
             remove(KEY_PAIRED_TOKEN)
+            remove(KEY_PAIRED_TOKEN_ENC)
             remove(KEY_PAIRED_PC_NAME)
             putInt(KEY_PAIRED_PORT, DEFAULT_SYNC_PORT)
         }
@@ -159,13 +196,64 @@ class AppPreferences(context: Context) {
     }
 
     fun toggleMusicWhitelistPackage(packageName: String, enabled: Boolean) {
-        val next = current.musicWhitelist.toMutableSet()
-        if (enabled) next.add(packageName) else next.remove(packageName)
-        setMusicWhitelist(next)
+        synchronized(prefsLock) {
+            val next = current.musicWhitelist.toMutableSet()
+            if (enabled) next.add(packageName) else next.remove(packageName)
+            setMusicWhitelist(next)
+        }
     }
 
     fun setMiuiAutostartConfirmed(confirmed: Boolean) {
         update { putBoolean(KEY_MIUI_AUTOSTART_CONFIRMED, confirmed) }
+    }
+
+    private object TokenCipher {
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val KEY_ALIAS = "timetrace_paired_token_aes_v1"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val PREFIX = "v1:"
+        private const val GCM_TAG_BITS = 128
+
+        private fun getOrCreateKey(): SecretKey {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+            if (existing != null) return existing
+
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            gen.init(spec)
+            return gen.generateKey()
+        }
+
+        fun encrypt(plain: String): String? = runCatching {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+            val ctB64 = Base64.encodeToString(
+                cipher.doFinal(plain.toByteArray(Charsets.UTF_8)),
+                Base64.NO_WRAP
+            )
+            "$PREFIX$ivB64:$ctB64"
+        }.getOrNull()
+
+        fun decrypt(encoded: String): String? = runCatching {
+            if (!encoded.startsWith(PREFIX)) return null
+            val body = encoded.removePrefix(PREFIX)
+            val parts = body.split(':')
+            if (parts.size != 2) return null
+            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        }.getOrNull()
     }
 
     companion object {
@@ -176,6 +264,7 @@ class AppPreferences(context: Context) {
         private const val KEY_PAIRED_HOST = "paired_host"
         private const val KEY_PAIRED_PORT = "paired_port"
         private const val KEY_PAIRED_TOKEN = "paired_token"
+        private const val KEY_PAIRED_TOKEN_ENC = "paired_token_enc"
         private const val KEY_PAIRED_PC_NAME = "paired_pc_name"
         private const val KEY_LAST_SYNC_TS = "last_sync_ts"
         private const val KEY_LAST_SYNC_SUMMARY = "last_sync_summary"

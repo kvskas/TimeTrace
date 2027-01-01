@@ -183,6 +183,7 @@
       const entCat = state.categories.find((c) => c.name === "娱乐");
       const autoCat = gameCat || entCat;
       return {
+        schemaVersion: 1,
         selectedCategoryIds: autoCat ? [autoCat.id] : [],
         includedAppIds: [],
         excludedAppIds: [],
@@ -193,6 +194,7 @@
     }
     const validCatIds = new Set(state.categories.map((c) => c.id));
     return {
+      schemaVersion: 1,
       selectedCategoryIds: Array.isArray(raw.selectedCategoryIds)
         ? raw.selectedCategoryIds.filter((id) => validCatIds.has(id))
         : [],
@@ -1003,20 +1005,26 @@
 
   // ==================== Data Loading ====================
 
+  let loadSeq = 0;
+
   async function loadData(isInit) {
+    const seq = ++loadSeq;
     try {
       const [categories, apps] = await Promise.all([
         TT.getCategories(),
         TT.getApps(true),
       ]);
+      if (seq !== loadSeq) return;
       state.categories = categories;
       state.apps = apps;
 
       if (isInit) {
         const saved = await TT.storage.get();
+        if (seq !== loadSeq) return;
         state.config = normalizeConfig(saved);
         if (!saved) {
           await TT.storage.set(state.config);
+          if (seq !== loadSeq) return;
         }
       }
 
@@ -1033,6 +1041,7 @@
             })
           : Promise.resolve([]),
       ]);
+      if (seq !== loadSeq) return;
 
       state.totalPcSeconds = homeStats?.totalSeconds || 0;
       state.allSegments = segments || [];

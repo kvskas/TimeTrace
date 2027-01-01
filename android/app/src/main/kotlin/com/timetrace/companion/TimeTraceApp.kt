@@ -1,6 +1,7 @@
 package com.timetrace.companion
 
 import android.app.Application
+import androidx.room.withTransaction
 import com.timetrace.companion.data.CacheCleanupManager
 import com.timetrace.companion.data.db.TimeTraceDatabase
 import com.timetrace.companion.data.prefs.AppPreferences
@@ -39,15 +40,13 @@ class TimeTraceApp : Application() {
             usageCollector = usageCollector,
             cacheCleanupManager = cacheCleanupManager,
             lanDiscoveryClient = lanDiscoveryClient,
-            syncClient = syncClient
+            syncClient = syncClient,
+            runInTransaction = { block -> database.withTransaction { block() } }
         )
     }
 
     override fun onCreate() {
         super.onCreate()
         UsageAndSyncWorker.schedulePeriodic(this)
-        if (preferences.current.foregroundKeepAliveEnabled) {
-            KeepAliveForegroundService.start(this)
-        }
     }
 }

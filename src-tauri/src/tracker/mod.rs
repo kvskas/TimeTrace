@@ -13,7 +13,35 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
+
+#[cfg(windows)]
+struct ComMtaGuard {
+    should_uninit: bool,
+}
+
+#[cfg(windows)]
+impl ComMtaGuard {
+    fn new() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
 
 const WAL_FLUSH_INTERVAL_SECS: i64 = 30;
 const AUDIO_POLL_INTERVAL_SECS: i64 = 2;
@@ -39,6 +67,8 @@ struct TrackerShared {
     migration_paused: AtomicBool,
     stop_flag: AtomicBool,
     on_pause_changed: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
+    tracker_thread: Mutex<Option<JoinHandle<()>>>,
+    event_handle: Mutex<Option<power::Win32EventHandle>>,
 }
 
 struct TrackerState {
@@ -48,6 +78,7 @@ struct TrackerState {
     is_display_off: bool,
     is_suspended: bool,
     is_idle: bool,
+    last_audio_keepalive_ts: Option<i64>,
     active: Option<ActiveSegment>,
     active_audio: HashMap<String, ActiveAudioSegment>,
     active_media: Option<ActiveMediaTrack>,
@@ -74,6 +105,21 @@ pub struct FallbackDecision {
     pub override_kind: OverrideKind,
     pub allow_silent_prev_override: bool,
     pub use_any_prev_active_pid: bool,
+}
+
+pub fn compute_effective_idle_secs(
+    raw_idle_secs: u64,
+    fg_playing_audio: bool,
+    last_audio_keepalive_ts: Option<i64>,
+    now: i64,
+) -> u64 {
+    if fg_playing_audio {
+        return 0;
+    }
+    match last_audio_keepalive_ts {
+        Some(ts) => raw_idle_secs.min(now.saturating_sub(ts).max(0) as u64),
+        None => raw_idle_secs,
+    }
 }
 
 /// Decides whether to fall back to a visible monitor-filling active app when the foreground
@@ -167,6 +213,7 @@ impl TrackerController {
                 is_display_off: false,
                 is_suspended: false,
                 is_idle: false,
+                last_audio_keepalive_ts: None,
                 active: None,
                 active_audio: HashMap::new(),
                 active_media: None,
@@ -181,18 +228,22 @@ impl TrackerController {
             migration_paused: AtomicBool::new(false),
             stop_flag: AtomicBool::new(false),
             on_pause_changed: Mutex::new(None),
+            tracker_thread: Mutex::new(None),
+            event_handle: Mutex::new(None),
         });
 
         let (tx, rx) = mpsc::channel();
-        power::spawn_win32_event_thread(tx);
+        let ev_handle = power::spawn_win32_event_thread(tx);
+        *shared.event_handle.lock() = Some(ev_handle);
 
         let worker_shared = Arc::clone(&shared);
-        std::thread::Builder::new()
+        let worker_handle = std::thread::Builder::new()
             .name("timetrace-tracker".to_string())
             .spawn(move || {
                 tracker_loop(worker_shared, rx);
             })
             .expect("Failed to spawn tracker thread");
+        *shared.tracker_thread.lock() = Some(worker_handle);
 
         Self { inner: shared }
     }
@@ -295,6 +346,7 @@ impl TrackerController {
                 *self.inner.now_playing.lock() = None;
                 let _ = self.inner.db.checkpoint();
                 st.is_paused = true;
+                st.last_audio_keepalive_ts = None;
                 st.resume_at_ts = auto_resume_minutes
                     .filter(|&m| m > 0)
                     .map(|m| now + (m as i64) * 60);
@@ -362,9 +414,15 @@ impl TrackerController {
         self.inner.migration_paused.store(false, Ordering::Release);
     }
 
-    /// Gracefully stop tracker and flush active segments before exiting app.
+    /// Gracefully stop tracker, join worker/hook threads, and flush active segments before exiting app.
     pub fn shutdown(&self) {
         self.inner.stop_flag.store(true, Ordering::Release);
+        if let Some(mut ev) = self.inner.event_handle.lock().take() {
+            ev.shutdown();
+        }
+        if let Some(h) = self.inner.tracker_thread.lock().take() {
+            let _ = h.join();
+        }
         let now = Utc::now().timestamp();
         let mut st = self.inner.state.lock();
         finalize_active_segment(&self.inner.db, &mut st.active, now, false);
@@ -382,6 +440,8 @@ impl TrackerController {
 }
 
 fn tracker_loop(shared: Arc<TrackerShared>, rx: Receiver<power::WinEvent>) {
+    #[cfg(windows)]
+    let _com_guard = ComMtaGuard::new();
     let mut input_monitor = input::InputMonitor::new();
 
     while !shared.stop_flag.load(Ordering::Acquire) {
@@ -469,6 +529,7 @@ fn handle_win_event(shared: &Arc<TrackerShared>, ev: power::WinEvent) {
         }
         power::WinEvent::SessionLocked => {
             st.is_locked = true;
+            st.last_audio_keepalive_ts = None;
             finalize_active_segment(&shared.db, &mut st.active, now, false);
             finalize_all_audio_segments(&shared.db, &mut st.active_audio);
             finalize_active_media(&shared.db, &mut st.active_media);
@@ -483,6 +544,7 @@ fn handle_win_event(shared: &Arc<TrackerShared>, ev: power::WinEvent) {
         power::WinEvent::DisplayOff => {
             // Stop foreground screen time when display turns off, but keep background audio/SMTC running.
             st.is_display_off = true;
+            st.last_audio_keepalive_ts = None;
             finalize_active_segment(&shared.db, &mut st.active, now, true);
         }
         power::WinEvent::DisplayOn => {
@@ -491,6 +553,7 @@ fn handle_win_event(shared: &Arc<TrackerShared>, ev: power::WinEvent) {
         }
         power::WinEvent::SystemSuspend => {
             st.is_suspended = true;
+            st.last_audio_keepalive_ts = None;
             finalize_active_segment(&shared.db, &mut st.active, now, false);
             finalize_all_audio_segments(&shared.db, &mut st.active_audio);
             finalize_active_media(&shared.db, &mut st.active_media);
@@ -513,10 +576,22 @@ fn tick_once(
     let now = Utc::now().timestamp();
     let mut auto_resumed = false;
 
-    {
+    let audio_enabled = shared.audio_tracking_enabled.load(Ordering::Acquire);
+    let media_enabled = shared.media_tracking_enabled.load(Ordering::Acquire);
+    let threshold_secs = (shared.idle_threshold_minutes.load(Ordering::Relaxed) as u64) * 60;
+
+    // Phase 1: short lock to snapshot flags and decide what I/O to sample unlocked
+    let (
+        should_poll_audio_media,
+        is_display_off,
+        prev_media_sig,
+        prev_media_has_cover,
+        prev_active_snap,
+        prev_override,
+        prev_last_keepalive,
+    ) = {
         let mut st = shared.state.lock();
 
-        // Check scheduled auto-resume
         if st.is_paused {
             if let Some(resume_at) = st.resume_at_ts {
                 if now >= resume_at {
@@ -529,6 +604,7 @@ fn tick_once(
         }
 
         if st.is_paused || st.is_locked || st.is_suspended {
+            st.last_audio_keepalive_ts = None;
             finalize_active_segment(&shared.db, &mut st.active, now, false);
             finalize_all_audio_segments(&shared.db, &mut st.active_audio);
             finalize_active_media(&shared.db, &mut st.active_media);
@@ -537,80 +613,105 @@ fn tick_once(
             return;
         }
 
-        let mut audio_snap: Option<audio::ActiveAudioSnapshot> = None;
-        let audio_enabled = shared.audio_tracking_enabled.load(Ordering::Acquire);
-        let media_enabled = shared.media_tracking_enabled.load(Ordering::Acquire);
-
-        // Background audio & music-pool-scoped SMTC polling (runs even during idle & display-off)
-        if (audio_enabled || media_enabled) && now - st.last_audio_poll_ts >= AUDIO_POLL_INTERVAL_SECS {
+        let poll_due = (audio_enabled || media_enabled)
+            && now - st.last_audio_poll_ts >= AUDIO_POLL_INTERVAL_SECS;
+        if poll_due {
             st.last_audio_poll_ts = now;
-            let snap = audio_snap.get_or_insert_with(audio::snapshot_active_audio);
-            let active_audio_app_keys = update_background_audio(
-                &shared.db,
-                &mut st.active_audio,
-                snap.active_pids(),
-                now,
-                audio_enabled,
-            );
-            if media_enabled {
-                let allowed_keys = shared.media_tracked_app_keys.lock().clone();
-                let np = update_background_media(
-                    &shared.db,
-                    &mut st.active_media,
-                    &allowed_keys,
-                    &active_audio_app_keys,
-                    now,
-                );
-                *shared.now_playing.lock() = np;
-            }
         }
 
-        if st.is_display_off {
-            finalize_active_segment(&shared.db, &mut st.active, now, true);
-            return;
-        }
-
-        // Compute idle duration from keyboard, mouse, and XInput gamepad
-        let activity = input_monitor.activity();
-        let raw_idle_secs = activity.effective_idle_secs();
-        let threshold_secs = (shared.idle_threshold_minutes.load(Ordering::Relaxed) as u64) * 60;
-
-        // Check foreground-only audio keepalive when idle is growing
-        let fg_playing_audio = if raw_idle_secs >= 2 {
-            if let Some(ref seg) = st.active {
-                audio_snap
-                    .get_or_insert_with(audio::snapshot_active_audio)
-                    .matches_process(seg.pid, seg.exe_path.as_deref())
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        let effective_idle_secs = if fg_playing_audio { 0 } else { raw_idle_secs };
-
-        if effective_idle_secs >= threshold_secs {
-            if !st.is_idle {
-                st.is_idle = true;
-                // Roll back active segment end timestamp to last valid input moment
-                let rollback_end = now - (effective_idle_secs as i64);
-                finalize_active_segment(&shared.db, &mut st.active, rollback_end, true);
-            }
-            return;
-        }
-
-        if st.is_idle {
-            st.is_idle = false;
-        }
-
-        // Inspect current foreground window and apply fullscreen fallback when needed
-        let fg_res = win32_app::inspect_foreground_window();
-        let prev_override = st
+        let prev_sig = st.active_media.as_ref().map(|m| m.signature.clone());
+        let prev_has_cov = st
+            .active_media
+            .as_ref()
+            .map(|m| m.cover_hash.is_some() || m.raw_cover_bytes.is_some())
+            .unwrap_or(false);
+        let active_snap = st
             .active
             .as_ref()
-            .map(|a| a.override_kind)
+            .map(|a| (a.pid, a.exe_path.clone(), a.override_kind));
+        let prev_ovr = active_snap
+            .as_ref()
+            .map(|(_, _, k)| *k)
             .unwrap_or(OverrideKind::None);
+        (
+            poll_due,
+            st.is_display_off,
+            prev_sig,
+            prev_has_cov,
+            active_snap,
+            prev_ovr,
+            st.last_audio_keepalive_ts,
+        )
+    };
+
+    // Phase 2: unlocked OS / WASAPI / WinRT / Win32 sampling
+    let mut audio_snap: Option<audio::ActiveAudioSnapshot> = None;
+    let mut sampled_audio_apps: Option<Vec<win32_app::ProcessAppInfo>> = None;
+    let mut sampled_smtc: Option<Option<media::SmtcPollResult>> = None;
+    let mut allowed_media_keys: HashSet<String> = HashSet::new();
+
+    if should_poll_audio_media {
+        let snap = audio_snap.get_or_insert_with(audio::snapshot_active_audio);
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut app_infos: Vec<win32_app::ProcessAppInfo> = Vec::new();
+        let mut active_audio_keys: Vec<String> = Vec::new();
+        for &pid in snap.active_pids() {
+            if let Some(info) = win32_app::resolve_process_app_info(pid) {
+                if seen_keys.insert(info.app_key.clone()) {
+                    active_audio_keys.push(info.app_key.clone());
+                    app_infos.push(info);
+                }
+            }
+        }
+        sampled_audio_apps = Some(app_infos);
+
+        if media_enabled {
+            allowed_media_keys = shared.media_tracked_app_keys.lock().clone();
+            let polled = if allowed_media_keys.is_empty() {
+                None
+            } else {
+                media::poll_smtc_playing_session(
+                    &allowed_media_keys,
+                    &active_audio_keys,
+                    prev_media_sig.as_deref(),
+                    prev_media_has_cover,
+                )
+            };
+            sampled_smtc = Some(polled);
+        }
+    }
+
+    let activity = input_monitor.activity();
+    let raw_idle_secs = activity.effective_idle_secs();
+
+    let fg_playing_audio = if !is_display_off && raw_idle_secs >= 2 {
+        if let Some((pid, ref exe_path, _)) = prev_active_snap {
+            audio_snap
+                .get_or_insert_with(audio::snapshot_active_audio)
+                .matches_process(pid, exe_path.as_deref())
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let provisional_keepalive = if fg_playing_audio {
+        Some(now)
+    } else {
+        prev_last_keepalive
+    };
+    let effective_idle_secs = compute_effective_idle_secs(
+        raw_idle_secs,
+        fg_playing_audio,
+        provisional_keepalive,
+        now,
+    );
+
+    let mut sampled_effective_app: Option<(Option<win32_app::ForegroundAppInfo>, OverrideKind)> =
+        None;
+    if !is_display_off && effective_idle_secs < threshold_secs {
+        let fg_res = win32_app::inspect_foreground_window();
         let gamepad_only_active = activity.is_gamepad_only_active();
         let gamepad_driving_hint = gamepad_only_active
             || (prev_override == OverrideKind::Gamepad && activity.kb_mouse_idle_secs >= 3);
@@ -633,7 +734,7 @@ fn tick_once(
             }
         };
 
-        let (effective_app, used_override) = match decide_fullscreen_fallback(
+        let resolved = match decide_fullscreen_fallback(
             fg_kind,
             prev_override,
             gamepad_only_active,
@@ -641,12 +742,12 @@ fn tick_once(
         ) {
             Some(decision) => {
                 let prev_pid = if decision.use_any_prev_active_pid {
-                    st.active.as_ref().map(|a| a.pid)
+                    prev_active_snap.as_ref().map(|(pid, _, _)| *pid)
                 } else {
-                    st.active
+                    prev_active_snap
                         .as_ref()
-                        .filter(|a| a.override_kind == OverrideKind::Gamepad)
-                        .map(|a| a.pid)
+                        .filter(|(_, _, kind)| *kind == OverrideKind::Gamepad)
+                        .map(|(pid, _, _)| *pid)
                 };
                 let snap = audio_snap.get_or_insert_with(audio::snapshot_active_audio);
                 match win32_app::find_gamepad_override_app(
@@ -661,10 +762,73 @@ fn tick_once(
             }
             None => (fg_app, OverrideKind::None),
         };
+        sampled_effective_app = Some(resolved);
+    }
+
+    // Phase 3: short lock to apply state transitions and persist to SQLite
+    {
+        let mut st = shared.state.lock();
+        if shared.stop_flag.load(Ordering::Acquire)
+            || shared.migration_paused.load(Ordering::Acquire)
+            || st.is_paused
+            || st.is_locked
+            || st.is_suspended
+        {
+            return;
+        }
+
+        if let Some(app_infos) = sampled_audio_apps {
+            apply_background_audio_infos(&shared.db, &mut st.active_audio, &app_infos, now, audio_enabled);
+        }
+        if let Some(polled) = sampled_smtc {
+            let np = apply_background_media_poll(
+                &shared.db,
+                &mut st.active_media,
+                &allowed_media_keys,
+                polled,
+                now,
+            );
+            *shared.now_playing.lock() = np;
+        }
+
+        if st.is_display_off {
+            st.last_audio_keepalive_ts = None;
+            finalize_active_segment(&shared.db, &mut st.active, now, true);
+            return;
+        }
+
+        if fg_playing_audio {
+            st.last_audio_keepalive_ts = Some(now);
+        }
+        let eff_idle = compute_effective_idle_secs(
+            raw_idle_secs,
+            fg_playing_audio,
+            st.last_audio_keepalive_ts,
+            now,
+        );
+
+        if eff_idle >= threshold_secs {
+            if !st.is_idle {
+                st.is_idle = true;
+                let rollback_end = now - (eff_idle as i64);
+                finalize_active_segment(&shared.db, &mut st.active, rollback_end, true);
+                st.last_audio_keepalive_ts = None;
+            }
+            return;
+        }
+
+        if st.is_idle {
+            st.is_idle = false;
+        }
+
+        let Some((effective_app, used_override)) = sampled_effective_app else {
+            return;
+        };
 
         match effective_app {
             None => {
                 // Desktop, filtered system shell, or hidden/invalid foreground with no fullscreen fallback
+                st.last_audio_keepalive_ts = None;
                 finalize_active_segment(&shared.db, &mut st.active, now, false);
             }
             Some(app) => {
@@ -685,6 +849,7 @@ fn tick_once(
 
                         // Check if user just added this app to ignore list
                         if shared.db.is_app_ignored(seg.app_id).unwrap_or(false) {
+                            st.last_audio_keepalive_ts = None;
                             finalize_active_segment(&shared.db, &mut st.active, now, false);
                             return;
                         }
@@ -705,6 +870,7 @@ fn tick_once(
                     }
                 } else {
                     // Switched to a different app: close previous segment first
+                    st.last_audio_keepalive_ts = None;
                     finalize_active_segment(&shared.db, &mut st.active, now, false);
 
                     // Upsert new app and start tracking if not ignored
@@ -789,27 +955,21 @@ fn finalize_active_segment(
     }
 }
 
-fn update_background_audio(
+fn apply_background_audio_infos(
     db: &Database,
     active_audio: &mut HashMap<String, ActiveAudioSegment>,
-    active_pids: &[u32],
+    app_infos: &[win32_app::ProcessAppInfo],
     now: i64,
     persist_audio: bool,
-) -> Vec<String> {
+) {
+    if !persist_audio {
+        return;
+    }
     let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut active_app_keys: Vec<String> = Vec::new();
     let mut need_checkpoint = false;
 
-    for &pid in active_pids {
-        let Some(info) = win32_app::resolve_process_app_info(pid) else {
-            continue;
-        };
+    for info in app_infos {
         if !seen_keys.insert(info.app_key.clone()) {
-            continue;
-        }
-        active_app_keys.push(info.app_key.clone());
-
-        if !persist_audio {
             continue;
         }
 
@@ -857,26 +1017,22 @@ fn update_background_audio(
         }
     }
 
-    if persist_audio {
-        let expired_keys: Vec<String> = active_audio
-            .iter()
-            .filter(|(k, seg)| {
-                !seen_keys.contains(*k) && now - seg.last_sound_ts > AUDIO_SILENCE_GRACE_SECS
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in expired_keys {
-            if let Some(seg) = active_audio.remove(&key) {
-                finalize_single_audio_segment(db, seg);
-            }
+    let expired_keys: Vec<String> = active_audio
+        .iter()
+        .filter(|(k, seg)| {
+            !seen_keys.contains(*k) && now - seg.last_sound_ts > AUDIO_SILENCE_GRACE_SECS
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired_keys {
+        if let Some(seg) = active_audio.remove(&key) {
+            finalize_single_audio_segment(db, seg);
         }
     }
 
     if need_checkpoint {
         let _ = db.checkpoint();
     }
-
-    active_app_keys
 }
 
 fn persist_or_update_audio_segment(db: &Database, seg: &mut ActiveAudioSegment, end_ts: i64) {
@@ -923,30 +1079,17 @@ fn finalize_all_audio_segments(
     }
 }
 
-fn update_background_media(
+fn apply_background_media_poll(
     db: &Database,
     active_media: &mut Option<ActiveMediaTrack>,
     allowed_app_keys: &HashSet<String>,
-    active_audio_app_keys: &[String],
+    polled: Option<media::SmtcPollResult>,
     now: i64,
 ) -> Option<NowPlayingInfo> {
     if allowed_app_keys.is_empty() {
         finalize_active_media(db, active_media);
         return None;
     }
-
-    let prev_sig = active_media.as_ref().map(|m| m.signature.as_str());
-    let prev_has_cover = active_media
-        .as_ref()
-        .map(|m| m.cover_hash.is_some() || m.raw_cover_bytes.is_some())
-        .unwrap_or(false);
-
-    let polled = media::poll_smtc_playing_session(
-        allowed_app_keys,
-        active_audio_app_keys,
-        prev_sig,
-        prev_has_cover,
-    );
 
     let Some(res) = polled else {
         if let Some(ref track) = *active_media {

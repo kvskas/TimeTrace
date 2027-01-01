@@ -13,9 +13,7 @@ use windows::Win32::Media::Audio::{
     IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 #[cfg(windows)]
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 #[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -81,9 +79,7 @@ pub fn snapshot_active_audio() -> ActiveAudioSnapshot {
     let mut snapshot = ActiveAudioSnapshot::default();
 
     unsafe {
-        // Ensure COM is initialized on this thread (safe to call repeatedly; RPC_E_CHANGED_MODE is fine)
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
+        // COM MTA is initialized once per worker thread via ComMtaGuard in tracker_loop.
         let enumerator: IMMDeviceEnumerator =
             match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
                 Ok(e) => e,

@@ -5,18 +5,16 @@ use crate::models::{
     ManualSegmentPreview, ManualSegmentResult, MediaCleanupPreview, MediaCleanupResult,
     MediaRetentionSettings, MigrateMode, PatinaImportPreview, PatinaImportResult,
     PluginAudioSegment, PluginMediaPlay, PluginSegment, ReassignResult, RestoreBackupResult,
-    SyncAppCategoryBinding, SyncCategoriesSnapshot, SyncCategoryChangeRequest, SyncCategoryItem,
-    SyncImportResult, SyncPayload, TargetDirCheck, TimelineSegment,
+    SyncAppCategoryBinding, SyncCategoriesSnapshot, SyncCategoryItem, SyncImportResult,
+    SyncPayload, TargetDirCheck, TimelineSegment,
 };
 use crate::patina_import;
 use base64::Engine;
 use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use parking_lot::Mutex;
 use rusqlite::{backup::Backup, params, Connection, OptionalExtension, Transaction};
-use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -579,10 +577,23 @@ impl Database {
         retention_days: u32,
         active_cover_hash: Option<&str>,
     ) -> Result<MediaCleanupPreview, String> {
+        let protected: Vec<String> = active_cover_hash
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        self.preview_media_cleanup_with_protected(now_ts, retention_days, &protected)
+    }
+
+    pub fn preview_media_cleanup_with_protected(
+        &self,
+        now_ts: i64,
+        retention_days: u32,
+        protected_covers: &[String],
+    ) -> Result<MediaCleanupPreview, String> {
         let days = retention_days.clamp(1, 3650) as i64;
         let cutoff = now_ts.saturating_sub(days.saturating_mul(86_400));
 
-        let (eligible_count, remaining_hashes, data_dir) = {
+        let (eligible_count, remaining_hashes, unlinked_hashes, data_dir) = {
             let inner = self.inner.lock();
             let eligible_ids = query_eligible_single_play_ids(&inner.conn, cutoff)?;
             let eligible_set: HashSet<i64> = eligible_ids.iter().copied().collect();
@@ -596,22 +607,30 @@ impl Database {
                 .map_err(|e| format!("Query cover refs failed: {}", e))?;
 
             let mut remaining = HashSet::new();
+            let mut unlinked = HashSet::new();
             for r in rows {
                 let (id, hash) = r.map_err(|e| format!("Read cover ref failed: {}", e))?;
                 if !eligible_set.contains(&id) {
                     remaining.insert(hash);
+                } else {
+                    unlinked.insert(hash.trim().to_lowercase());
                 }
             }
-            if let Some(active) = active_cover_hash {
-                let trimmed = active.trim();
+            for active in protected_covers {
+                let trimmed = active.trim().to_lowercase();
                 if !trimmed.is_empty() {
-                    remaining.insert(trimmed.to_string());
+                    remaining.insert(trimmed);
                 }
             }
-            (eligible_ids.len(), remaining, inner.data_dir.clone())
+            (eligible_ids.len(), remaining, unlinked, inner.data_dir.clone())
         };
 
-        let orphans = crate::media_covers::find_orphan_covers(&data_dir, &remaining_hashes);
+        let orphans = crate::media_covers::find_orphan_covers_with_grace(
+            &data_dir,
+            &remaining_hashes,
+            &unlinked_hashes,
+            crate::media_covers::ORPHAN_GRACE_SECS,
+        );
         let reclaimable_bytes: u64 = orphans.iter().map(|(_, sz)| *sz).sum();
 
         Ok(MediaCleanupPreview {
@@ -629,10 +648,23 @@ impl Database {
         retention_days: u32,
         active_cover_hash: Option<&str>,
     ) -> Result<MediaCleanupResult, String> {
+        let protected: Vec<String> = active_cover_hash
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        self.execute_media_cleanup_with_protected(now_ts, retention_days, &protected)
+    }
+
+    pub fn execute_media_cleanup_with_protected(
+        &self,
+        now_ts: i64,
+        retention_days: u32,
+        protected_covers: &[String],
+    ) -> Result<MediaCleanupResult, String> {
         let days = retention_days.clamp(1, 3650) as i64;
         let cutoff = now_ts.saturating_sub(days.saturating_mul(86_400));
 
-        let (deleted_plays, remaining_hashes, data_dir) = {
+        let (deleted_plays, remaining_hashes, unlinked_hashes, data_dir) = {
             let mut inner = self.inner.lock();
             let eligible_ids = query_eligible_single_play_ids(&inner.conn, cutoff)?;
             let tx = inner
@@ -641,7 +673,23 @@ impl Database {
                 .map_err(|e| format!("Begin media cleanup tx failed: {}", e))?;
 
             let mut deleted = 0usize;
+            let mut unlinked = HashSet::new();
             for id in &eligible_ids {
+                if let Ok(Some(h)) = tx
+                    .query_row(
+                        "SELECT cover_hash FROM media_plays WHERE id = ?1",
+                        params![id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                {
+                    if let Some(hash) = h {
+                        let clean = hash.trim().to_lowercase();
+                        if !clean.is_empty() {
+                            unlinked.insert(clean);
+                        }
+                    }
+                }
                 deleted += tx
                     .execute("DELETE FROM media_plays WHERE id = ?1", params![id])
                     .map_err(|e| format!("Delete expired media play failed: {}", e))?;
@@ -668,21 +716,26 @@ impl Database {
                     remaining.insert(r.map_err(|e| format!("Read remaining cover failed: {}", e))?);
                 }
             }
-            if let Some(active) = active_cover_hash {
-                let trimmed = active.trim();
+            for active in protected_covers {
+                let trimmed = active.trim().to_lowercase();
                 if !trimmed.is_empty() {
-                    remaining.insert(trimmed.to_string());
+                    remaining.insert(trimmed);
                 }
             }
 
             tx.commit()
                 .map_err(|e| format!("Commit media cleanup tx failed: {}", e))?;
 
-            (deleted, remaining, inner.data_dir.clone())
+            (deleted, remaining, unlinked, inner.data_dir.clone())
         };
 
         let (deleted_covers, reclaimed_bytes) =
-            crate::media_covers::delete_orphan_covers(&data_dir, &remaining_hashes);
+            crate::media_covers::delete_orphan_covers_with_grace(
+                &data_dir,
+                &remaining_hashes,
+                &unlinked_hashes,
+                crate::media_covers::ORPHAN_GRACE_SECS,
+            );
 
         Ok(MediaCleanupResult {
             deleted_plays,
@@ -1393,24 +1446,41 @@ impl Database {
             return Ok(());
         }
         let mut inner = self.inner.lock();
-        let exists: Option<i64> = inner
+        let cat_platform: Option<String> = inner
             .conn
             .query_row(
-                "SELECT id FROM categories WHERE id = ?1",
+                "SELECT platform FROM categories WHERE id = ?1",
                 params![category_id],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| format!("Check category failed: {}", e))?;
-        if exists.is_none() {
+        let Some(cat_platform) = cat_platform else {
             return Err("目标分类不存在".to_string());
-        }
+        };
 
         let tx = inner
             .conn
             .transaction()
             .map_err(|e| format!("Begin tx failed: {}", e))?;
         for &app_id in app_ids {
+            let app_platform: Option<String> = tx
+                .query_row(
+                    "SELECT platform FROM apps WHERE id = ?1",
+                    params![app_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Check app platform failed: {}", e))?;
+            let Some(app_platform) = app_platform else {
+                return Err(format!("应用不存在 (id={})", app_id));
+            };
+            if app_platform != cat_platform {
+                return Err(format!(
+                    "不能跨平台分配分类：应用平台 ({}) 与分类平台 ({}) 不一致",
+                    app_platform, cat_platform
+                ));
+            }
             tx.execute(
                 "UPDATE apps SET category_id = ?1 WHERE id = ?2",
                 params![category_id, app_id],
@@ -1519,17 +1589,24 @@ impl Database {
         }
 
         let inner = self.inner.lock();
-        let cat_exists: Option<i64> = inner
+        let cat_platform: Option<String> = inner
             .conn
             .query_row(
-                "SELECT id FROM categories WHERE id = ?1",
+                "SELECT platform FROM categories WHERE id = ?1",
                 params![category_id],
                 |r| r.get(0),
             )
             .optional()
             .map_err(|e| format!("Check category failed: {}", e))?;
-        if cat_exists.is_none() {
-            return Err("所选分类不存在".to_string());
+        match cat_platform.as_deref() {
+            None => return Err("所选分类不存在".to_string()),
+            Some("windows") => {}
+            Some(other) => {
+                return Err(format!(
+                    "本地自定义项目只能关联 PC (windows) 分类，不能关联 {} 分类",
+                    other
+                ));
+            }
         }
 
         let now = Utc::now().timestamp();
@@ -1551,17 +1628,23 @@ impl Database {
 
         let app_id = if let Some(resolved_exe_name) = cleaned_exe_name {
             let app_key = resolved_exe_name.to_lowercase();
-            let existing: Option<(i64, String, Option<String>)> = inner
+            let existing: Option<(i64, String, Option<String>, String)> = inner
                 .conn
                 .query_row(
-                    "SELECT id, display_name, icon_base64 FROM apps WHERE app_key = ?1",
+                    "SELECT id, display_name, icon_base64, platform FROM apps WHERE app_key = ?1",
                     params![app_key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(|e| format!("Query app by key failed: {}", e))?;
 
-            if let Some((id, existing_display, existing_icon)) = existing {
+            if let Some((id, existing_display, existing_icon, existing_platform)) = existing {
+                if existing_platform != "windows" {
+                    return Err(format!(
+                        "目标应用属于 {} 平台，不能作为本地 PC 项目更新",
+                        existing_platform
+                    ));
+                }
                 let next_icon = if existing_icon.is_none() {
                     icon_base64
                 } else {
@@ -1723,7 +1806,8 @@ impl Database {
         let mut raw_apps = Vec::new();
         let mut total_seconds: i64 = 0;
         let mut cat_map_by_id: HashMap<i64, (String, String, i64)> = HashMap::new();
-        let mut cat_map_by_name: HashMap<String, (i64, String, String, i64)> = HashMap::new();
+        let mut cat_map_by_name: HashMap<String, (i64, String, String, i64, Vec<i64>)> =
+            HashMap::new();
 
         for r in rows {
             let item = r.map_err(|e| format!("Read stat row failed: {}", e))?;
@@ -1734,6 +1818,9 @@ impl Database {
                     .entry(merge_key)
                     .and_modify(|e| {
                         e.3 += item.duration;
+                        if !e.4.contains(&item.category_id) {
+                            e.4.push(item.category_id);
+                        }
                         if item.category_id < e.0 {
                             e.0 = item.category_id;
                             e.1 = item.category_name.clone();
@@ -1746,6 +1833,7 @@ impl Database {
                             item.category_name.clone(),
                             item.category_color.clone(),
                             item.duration,
+                            vec![item.category_id],
                         )
                     });
             } else {
@@ -1798,7 +1886,8 @@ impl Database {
         let mut by_category: Vec<CategoryStat> = if norm_device.is_none() {
             cat_map_by_name
                 .into_values()
-                .map(|(cat_id, name, color, dur)| {
+                .map(|(cat_id, name, color, dur, mut merged_ids)| {
+                    merged_ids.sort_unstable();
                     let pct = if total_seconds > 0 {
                         (dur as f64 / total_seconds as f64) * 100.0
                     } else {
@@ -1810,6 +1899,7 @@ impl Database {
                         color,
                         duration_seconds: dur,
                         percentage: pct,
+                        merged_category_ids: merged_ids,
                     }
                 })
                 .collect()
@@ -1828,6 +1918,7 @@ impl Database {
                         color,
                         duration_seconds: dur,
                         percentage: pct,
+                        merged_category_ids: vec![cat_id],
                     }
                 })
                 .collect()
@@ -2182,31 +2273,40 @@ impl Database {
         target_app_id: i64,
     ) -> Result<ReassignResult, String> {
         let mut inner = self.inner.lock();
-        let target_exists: Option<i64> = inner
+        let target_platform: Option<String> = inner
             .conn
             .query_row(
-                "SELECT id FROM apps WHERE id = ?1",
+                "SELECT platform FROM apps WHERE id = ?1",
                 params![target_app_id],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| format!("Check target app failed: {}", e))?;
-        if target_exists.is_none() {
+        let Some(target_platform) = target_platform else {
             return Err("目标应用不存在".to_string());
-        }
+        };
 
-        let seg: Option<(i64, i64, i64)> = inner
+        let seg: Option<(i64, String, i64, i64)> = inner
             .conn
             .query_row(
-                "SELECT app_id, start_ts, end_ts FROM usage_segments WHERE id = ?1",
+                "SELECT s.app_id, a.platform, s.start_ts, s.end_ts
+                 FROM usage_segments s
+                 JOIN apps a ON a.id = s.app_id
+                 WHERE s.id = ?1",
                 params![segment_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .map_err(|e| format!("Query segment failed: {}", e))?;
-        let Some((current_app_id, start_ts, end_ts)) = seg else {
+        let Some((current_app_id, source_platform, start_ts, end_ts)) = seg else {
             return Err("记录片段不存在".to_string());
         };
+        if source_platform != target_platform {
+            return Err(format!(
+                "不能跨平台修改片段归属：源应用平台 ({}) 与目标应用平台 ({}) 不一致",
+                source_platform, target_platform
+            ));
+        }
 
         if current_app_id == target_app_id {
             return Ok(ReassignResult {
@@ -2262,18 +2362,18 @@ impl Database {
             return Err("结束时间必须晚于开始时间".to_string());
         }
         let mut inner = self.inner.lock();
-        let target_exists: Option<i64> = inner
+        let target_platform: Option<String> = inner
             .conn
             .query_row(
-                "SELECT id FROM apps WHERE id = ?1",
+                "SELECT platform FROM apps WHERE id = ?1",
                 params![target_app_id],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| format!("Check target app failed: {}", e))?;
-        if target_exists.is_none() {
+        let Some(target_platform) = target_platform else {
             return Err("目标应用不存在".to_string());
-        }
+        };
 
         let rows = fetch_overlapping_segments(
             &inner.conn,
@@ -2282,6 +2382,29 @@ impl Database {
             source_app_ids,
             device_id,
         )?;
+        let mut checked_app_ids: HashSet<i64> = HashSet::new();
+        for (_, app_id, _, _, _, _, _) in &rows {
+            if *app_id == target_app_id || !checked_app_ids.insert(*app_id) {
+                continue;
+            }
+            let src_platform: Option<String> = inner
+                .conn
+                .query_row(
+                    "SELECT platform FROM apps WHERE id = ?1",
+                    params![app_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Check source app platform failed: {}", e))?;
+            if let Some(src_platform) = src_platform {
+                if src_platform != target_platform {
+                    return Err(format!(
+                        "不能跨平台批量修改片段归属：源应用平台 ({}) 与目标应用平台 ({}) 不一致",
+                        src_platform, target_platform
+                    ));
+                }
+            }
+        }
         let mut affected_segments = 0i64;
         let mut total_reassigned_seconds = 0i64;
         let mut max_end_ts = 0i64;
@@ -2592,9 +2715,12 @@ impl Database {
     }
 
     pub fn delete_single_segment(&self, segment_id: i64) -> Result<i64, String> {
-        let inner = self.inner.lock();
-        let seg: Option<(i64, i64)> = inner
+        let mut inner = self.inner.lock();
+        let tx = inner
             .conn
+            .transaction()
+            .map_err(|e| format!("Begin delete single segment tx failed: {}", e))?;
+        let seg: Option<(i64, i64)> = tx
             .query_row(
                 "SELECT start_ts, end_ts FROM usage_segments WHERE id = ?1",
                 params![segment_id],
@@ -2605,10 +2731,11 @@ impl Database {
         let Some((s, e)) = seg else {
             return Err("记录片段不存在".to_string());
         };
-        inner
-            .conn
-            .execute("DELETE FROM usage_segments WHERE id = ?1", params![segment_id])
+        record_deleted_remote_tombstone(&tx, segment_id)?;
+        tx.execute("DELETE FROM usage_segments WHERE id = ?1", params![segment_id])
             .map_err(|err| format!("Delete segment failed: {}", err))?;
+        tx.commit()
+            .map_err(|err| format!("Commit delete single segment tx failed: {}", err))?;
         let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok((e - s).max(0))
     }
@@ -2617,6 +2744,7 @@ impl Database {
 
     pub fn export_sqlite_backup(&self, dest_path: &Path) -> Result<(), String> {
         let inner = self.inner.lock();
+        ensure_not_live_db_path(&inner.data_dir, dest_path)?;
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create destination directory: {}", e))?;
@@ -2646,6 +2774,7 @@ impl Database {
         end_ts: Option<i64>,
     ) -> Result<usize, String> {
         let inner = self.inner.lock();
+        ensure_not_live_db_path(&inner.data_dir, dest_path)?;
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create CSV directory: {}", e))?;
@@ -2791,9 +2920,25 @@ impl Database {
     /// Safely migrate or switch database directory.
     /// Caller should pause/flush tracker before calling this.
     pub fn migrate_data_dir(&self, target_dir: PathBuf, mode: MigrateMode) -> Result<String, String> {
+        self.migrate_data_dir_with_bootstrap_dir(target_dir, mode, None)
+    }
+
+    pub fn migrate_data_dir_with_bootstrap_dir(
+        &self,
+        target_dir: PathBuf,
+        mode: MigrateMode,
+        bootstrap_default_dir: Option<&Path>,
+    ) -> Result<String, String> {
         let mut inner = self.inner.lock();
-        if normalize_path_cmp(&inner.data_dir) == normalize_path_cmp(&target_dir) {
+        let cur_norm = normalize_path_cmp(&inner.data_dir);
+        let dst_norm = normalize_path_cmp(&target_dir);
+        if cur_norm == dst_norm {
             return Ok(inner.data_dir.to_string_lossy().to_string());
+        }
+        if dst_norm.starts_with(&format!("{}\\", cur_norm))
+            || dst_norm.starts_with(&format!("{}/", cur_norm))
+        {
+            return Err("目标目录不能位于当前数据目录内部".to_string());
         }
 
         fs::create_dir_all(&target_dir)
@@ -2810,28 +2955,52 @@ impl Database {
                     return Err("目标目录已存在数据库文件，请选择加载已有数据或覆盖".to_string());
                 }
                 backup_conn_to_path(&inner.conn, &target_db_path)?;
-                copy_dir_if_exists(
+                copy_dir_recursive_if_exists(
                     &inner.data_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
                     &target_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
-                );
-                copy_dir_if_exists(
+                    false,
+                )?;
+                copy_dir_recursive_if_exists(
                     &inner.data_dir.join(BACKUPS_DIR_NAME),
                     &target_dir.join(BACKUPS_DIR_NAME),
-                );
+                    false,
+                )?;
+                copy_dir_recursive_if_exists(
+                    &inner.data_dir.join(crate::plugins::PLUGINS_DIR_NAME),
+                    &target_dir.join(crate::plugins::PLUGINS_DIR_NAME),
+                    false,
+                )?;
+                copy_dir_recursive_if_exists(
+                    &inner.data_dir.join(crate::plugins::PLUGIN_DATA_DIR_NAME),
+                    &target_dir.join(crate::plugins::PLUGIN_DATA_DIR_NAME),
+                    false,
+                )?;
             }
             MigrateMode::Overwrite => {
                 // Remove stale WAL/SHM files in target if present
                 let _ = fs::remove_file(target_dir.join("timetrace.db-wal"));
                 let _ = fs::remove_file(target_dir.join("timetrace.db-shm"));
                 backup_conn_to_path(&inner.conn, &target_db_path)?;
-                copy_dir_if_exists(
+                copy_dir_recursive_if_exists(
                     &inner.data_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
                     &target_dir.join(crate::media_covers::MEDIA_COVERS_DIR_NAME),
-                );
-                copy_dir_if_exists(
+                    true,
+                )?;
+                copy_dir_recursive_if_exists(
                     &inner.data_dir.join(BACKUPS_DIR_NAME),
                     &target_dir.join(BACKUPS_DIR_NAME),
-                );
+                    true,
+                )?;
+                copy_dir_recursive_if_exists(
+                    &inner.data_dir.join(crate::plugins::PLUGINS_DIR_NAME),
+                    &target_dir.join(crate::plugins::PLUGINS_DIR_NAME),
+                    true,
+                )?;
+                copy_dir_recursive_if_exists(
+                    &inner.data_dir.join(crate::plugins::PLUGIN_DATA_DIR_NAME),
+                    &target_dir.join(crate::plugins::PLUGIN_DATA_DIR_NAME),
+                    true,
+                )?;
             }
             MigrateMode::LoadExisting => {
                 if !target_db_path.exists() {
@@ -2855,7 +3024,11 @@ impl Database {
         upsert_setting_conn(&new_conn, "last_app_version", env!("CARGO_PKG_VERSION"))?;
 
         // Persist bootstrap pointer before switching in-memory handle
-        bootstrap::save_data_dir(&target_dir)?;
+        if let Some(boot_dir) = bootstrap_default_dir {
+            bootstrap::save_data_dir_in(boot_dir, &target_dir)?;
+        } else {
+            bootstrap::save_data_dir(&target_dir)?;
+        }
 
         inner.conn = new_conn;
         inner.data_dir = target_dir.clone();
@@ -2885,13 +3058,13 @@ impl Database {
                 return Ok(trimmed);
             }
         }
-        let token = generate_sync_token();
+        let token = generate_sync_token()?;
         self.set_setting("sync_token", &token)?;
         Ok(token)
     }
 
     pub fn reset_sync_token(&self) -> Result<String, String> {
-        let token = generate_sync_token();
+        let token = generate_sync_token()?;
         self.set_setting("sync_token", &token)?;
         Ok(token)
     }
@@ -2968,7 +3141,7 @@ impl Database {
             return Err("不可删除本机电脑设备".to_string());
         }
 
-        let (remaining_hashes, data_dir) = {
+        let (remaining_hashes, unlinked_hashes, data_dir) = {
             let mut inner = self.inner.lock();
             let exists: Option<i64> = inner
                 .conn
@@ -2987,11 +3160,34 @@ impl Database {
                 .conn
                 .transaction()
                 .map_err(|e| format!("Begin delete device tx failed: {}", e))?;
+            let mut unlinked = HashSet::new();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT DISTINCT cover_hash FROM media_plays WHERE device_id = ?1 AND cover_hash IS NOT NULL",
+                    )
+                    .map_err(|e| format!("Prepare device covers failed: {}", e))?;
+                let rows = stmt
+                    .query_map(params![trimmed], |row| row.get::<_, String>(0))
+                    .map_err(|e| format!("Query device covers failed: {}", e))?;
+                for r in rows {
+                    let h = r.map_err(|e| format!("Read device cover hash failed: {}", e))?;
+                    let clean = h.trim().to_lowercase();
+                    if !clean.is_empty() {
+                        unlinked.insert(clean);
+                    }
+                }
+            }
             tx.execute(
                 "DELETE FROM usage_segments WHERE device_id = ?1",
                 params![trimmed],
             )
             .map_err(|e| format!("Delete device usage_segments failed: {}", e))?;
+            tx.execute(
+                "DELETE FROM deleted_remote_segments WHERE device_id = ?1",
+                params![trimmed],
+            )
+            .map_err(|e| format!("Delete device tombstones failed: {}", e))?;
             tx.execute(
                 "DELETE FROM audio_segments WHERE device_id = ?1",
                 params![trimmed],
@@ -3023,10 +3219,15 @@ impl Database {
             tx.commit()
                 .map_err(|e| format!("Commit delete device tx failed: {}", e))?;
             let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-            (remaining, inner.data_dir.clone())
+            (remaining, unlinked, inner.data_dir.clone())
         };
 
-        let _ = crate::media_covers::delete_orphan_covers(&data_dir, &remaining_hashes);
+        let _ = crate::media_covers::delete_orphan_covers_with_grace(
+            &data_dir,
+            &remaining_hashes,
+            &unlinked_hashes,
+            crate::media_covers::ORPHAN_GRACE_SECS,
+        );
         Ok(())
     }
 
@@ -3260,6 +3461,20 @@ impl Database {
                 id
             };
 
+            let is_deleted: bool = tx
+                .query_row(
+                    "SELECT 1 FROM deleted_remote_segments WHERE device_id = ?1 AND remote_uid = ?2",
+                    params![device_id, uid],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|e| format!("Check remote segment tombstone failed: {}", e))?
+                .unwrap_or(false);
+            if is_deleted {
+                skipped_duplicate_usage_segments += 1;
+                continue;
+            }
+
             let changed = tx
                 .execute(
                     "INSERT OR IGNORE INTO usage_segments (app_id, start_ts, end_ts, is_manual, note, device_id, remote_uid)
@@ -3285,6 +3500,7 @@ impl Database {
         let mut inserted_media_plays = 0usize;
         let mut skipped_duplicate_media_plays = 0usize;
         let mut inserted_audio_segments = 0usize;
+        let mut superseded_covers: HashSet<String> = HashSet::new();
         for play in &payload.media_plays {
             let uid = play.remote_uid.trim();
             let title = play.title.trim();
@@ -3323,7 +3539,19 @@ impl Database {
                 play.artist.trim(),
                 play.album.trim(),
             );
-            let resolved_cover: Option<String> = existing_canonical.or_else(|| {
+            let resolved_cover: Option<String> = if let Some(ref canonical) = existing_canonical {
+                if let Some(raw) = play.cover_hash.as_deref() {
+                    let clean = raw.trim().to_lowercase();
+                    if let Some(mapped) = cover_map.get(&clean) {
+                        if mapped != canonical {
+                            superseded_covers.insert(mapped.clone());
+                        }
+                    } else if clean != *canonical && crate::media_covers::validate_cover_key(&clean) {
+                        superseded_covers.insert(clean);
+                    }
+                }
+                Some(canonical.clone())
+            } else {
                 play.cover_hash.as_deref().and_then(|raw| {
                     let clean = raw.trim().to_lowercase();
                     if clean.is_empty() {
@@ -3339,7 +3567,7 @@ impl Database {
                     }
                     None
                 })
-            });
+            };
 
             let source_app_id = if !play.source_app_id.trim().is_empty() {
                 play.source_app_id.trim().to_string()
@@ -3394,8 +3622,8 @@ impl Database {
         let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         drop(inner);
 
-        // Automatically unify duplicate covers across PC/phone and remove orphaned files.
-        let _ = self.deduplicate_media_covers(None);
+        // Automatically unify duplicate covers across PC/phone and remove orphaned/superseded files.
+        let _ = self.deduplicate_media_covers_internal(&[], &superseded_covers);
 
         Ok(SyncImportResult {
             device_id,
@@ -3496,81 +3724,6 @@ impl Database {
         })
     }
 
-    pub fn apply_mobile_category_changes(
-        &self,
-        req: &SyncCategoryChangeRequest,
-    ) -> Result<SyncCategoriesSnapshot, String> {
-        {
-            let inner = self.inner.lock();
-            let now_ts = Utc::now().timestamp();
-
-            let ensure_cat = |name_raw: &str, color_raw: &str| -> Result<i64, String> {
-                let name = name_raw.trim();
-                if name.is_empty() {
-                    return Err("分类名称不能为空".to_string());
-                }
-                if let Some(existing_id) = inner
-                    .conn
-                    .query_row(
-                        "SELECT id FROM categories WHERE platform = 'android' AND name = ?1",
-                        params![name],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .optional()
-                    .map_err(|e| format!("Query category failed: {}", e))?
-                {
-                    return Ok(existing_id);
-                }
-                let color = if color_raw.trim().starts_with('#') && color_raw.trim().len() >= 4 {
-                    color_raw.trim().to_string()
-                } else {
-                    "#6366F1".to_string()
-                };
-                let max_order: i64 = inner
-                    .conn
-                    .query_row(
-                        "SELECT COALESCE(MAX(sort_order), 0) FROM categories WHERE platform = 'android' AND is_system = 0",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or(0);
-                inner
-                    .conn
-                    .execute(
-                        "INSERT INTO categories (name, color, is_system, sort_order, created_at, platform)
-                         VALUES (?1, ?2, 0, ?3, ?4, 'android')",
-                        params![name, color, max_order + 1, now_ts],
-                    )
-                    .map_err(|e| format!("Insert mobile category failed: {}", e))?;
-                Ok(inner.conn.last_insert_rowid())
-            };
-
-            for item in &req.create_categories {
-                if !item.name.trim().is_empty() {
-                    let _ = ensure_cat(&item.name, &item.color)?;
-                }
-            }
-
-            for assign in &req.assignments {
-                let norm_key = normalize_sync_app_key(&assign.app_key, "", "android");
-                let cat_name = assign.category_name.trim();
-                if norm_key.is_empty() || cat_name.is_empty() {
-                    continue;
-                }
-                let color = assign.category_color.as_deref().unwrap_or("#6366F1");
-                let cat_id = ensure_cat(cat_name, color)?;
-                inner
-                    .conn
-                    .execute(
-                        "UPDATE apps SET category_id = ?1 WHERE app_key = ?2",
-                        params![cat_id, norm_key],
-                    )
-                    .map_err(|e| format!("Update mobile app category failed: {}", e))?;
-            }
-        }
-        self.get_sync_categories_snapshot()
-    }
-
     /// Unify duplicate album/track covers (e.g. PC SMTC `.png` vs Android `.jpg`) onto a single
     /// canonical cover file and delete unreferenced duplicate files from `media_covers/`.
     /// Returns `(updated_rows, deleted_files, reclaimed_bytes)`.
@@ -3578,16 +3731,41 @@ impl Database {
         &self,
         active_cover_hash: Option<&str>,
     ) -> Result<(usize, usize, u64), String> {
+        let protected: Vec<String> = active_cover_hash
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        self.deduplicate_media_covers_with_protected(&protected)
+    }
+
+    pub fn deduplicate_media_covers_with_protected(
+        &self,
+        protected_covers: &[String],
+    ) -> Result<(usize, usize, u64), String> {
+        let empty = HashSet::new();
+        self.deduplicate_media_covers_internal(protected_covers, &empty)
+    }
+
+    fn deduplicate_media_covers_internal(
+        &self,
+        protected_covers: &[String],
+        extra_unlinked: &HashSet<String>,
+    ) -> Result<(usize, usize, u64), String> {
         let data_dir = self.data_dir();
         let covers_dir = crate::media_covers::media_covers_dir(&data_dir);
 
-        let (updated_rows, referenced): (usize, HashSet<String>) = {
+        let (updated_rows, referenced, unlinked_hashes): (usize, HashSet<String>, HashSet<String>) = {
             let mut inner = self.inner.lock();
             let tx = inner
                 .conn
                 .transaction()
                 .map_err(|e| format!("Begin cover dedup tx failed: {}", e))?;
             let mut updated = 0usize;
+            let mut unlinked: HashSet<String> = extra_unlinked
+                .iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
 
             // Phase A: Deduplicate by (LOWER(TRIM(album)), LOWER(TRIM(artist)))
             let album_groups: Vec<(String, String)> = {
@@ -3629,6 +3807,12 @@ impl Database {
                     rows
                 };
                 if let Some(canonical) = pick_canonical_cover(&covers_dir, &hashes) {
+                    for h in &hashes {
+                        let clean = h.trim().to_lowercase();
+                        if clean != canonical && !clean.is_empty() {
+                            unlinked.insert(clean);
+                        }
+                    }
                     let changed = tx
                         .execute(
                             "UPDATE media_plays
@@ -3684,6 +3868,12 @@ impl Database {
                     rows
                 };
                 if let Some(canonical) = pick_canonical_cover(&covers_dir, &hashes) {
+                    for h in &hashes {
+                        let clean = h.trim().to_lowercase();
+                        if clean != canonical && !clean.is_empty() {
+                            unlinked.insert(clean);
+                        }
+                    }
                     let changed = tx
                         .execute(
                             "UPDATE media_plays
@@ -3714,7 +3904,7 @@ impl Database {
                     }
                 }
             }
-            if let Some(active) = active_cover_hash {
+            for active in protected_covers {
                 let clean = active.trim().to_lowercase();
                 if crate::media_covers::validate_cover_key(&clean) {
                     refs.insert(clean);
@@ -3723,11 +3913,16 @@ impl Database {
 
             tx.commit()
                 .map_err(|e| format!("Commit cover dedup tx failed: {}", e))?;
-            (updated, refs)
+            (updated, refs, unlinked)
         };
 
         let (deleted_files, reclaimed_bytes) =
-            crate::media_covers::delete_orphan_covers(&data_dir, &referenced);
+            crate::media_covers::delete_orphan_covers_with_grace(
+                &data_dir,
+                &referenced,
+                &unlinked_hashes,
+                crate::media_covers::ORPHAN_GRACE_SECS,
+            );
         Ok((updated_rows, deleted_files, reclaimed_bytes))
     }
 }
@@ -3897,6 +4092,13 @@ fn init_schema(conn: &Connection) -> Result<(i64, i64), String> {
             model TEXT NOT NULL DEFAULT '',
             last_sync_ts INTEGER,
             created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS deleted_remote_segments (
+            device_id TEXT NOT NULL,
+            remote_uid TEXT NOT NULL,
+            deleted_at INTEGER NOT NULL,
+            PRIMARY KEY (device_id, remote_uid)
         );",
     )
     .map_err(|e| format!("Failed to initialize database schema: {}", e))?;
@@ -4074,6 +4276,9 @@ fn ensure_categories_platform_isolation(conn: &Connection) -> Result<(), String>
              ALTER TABLE categories_new RENAME TO categories;
              COMMIT;",
         );
+        if migrate_res.is_err() && !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
         let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
         migrate_res.map_err(|e| format!("Migrate categories platform isolation failed: {}", e))?;
     }
@@ -4260,15 +4465,37 @@ fn normalize_sync_app_key(raw_key: &str, raw_pkg: &str, platform: &str) -> Strin
     }
 }
 
-fn generate_sync_token() -> String {
-    let mut parts = [0u64; 2];
-    for (idx, slot) in parts.iter_mut().enumerate() {
-        let mut h = RandomState::new().build_hasher();
-        h.write_usize(idx);
-        h.write_i64(Utc::now().timestamp_nanos_opt().unwrap_or(0));
-        *slot = h.finish();
+fn generate_sync_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    #[cfg(windows)]
+    {
+        use windows::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        let status = unsafe {
+            BCryptGenRandom(
+                BCRYPT_ALG_HANDLE::default(),
+                &mut bytes,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status
+            .ok()
+            .map_err(|e| format!("生成安全随机密钥失败: {}", e))?;
     }
-    format!("{:016x}{:016x}", parts[0], parts[1])
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut f = fs::File::open("/dev/urandom")
+            .map_err(|e| format!("无法打开 /dev/urandom: {}", e))?;
+        f.read_exact(&mut bytes)
+            .map_err(|e| format!("读取安全随机字节失败: {}", e))?;
+    }
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{:02x}", b));
+    }
+    Ok(out)
 }
 
 fn get_app_info_by_id(conn: &Connection, app_id: i64) -> Result<AppInfo, String> {
@@ -4328,17 +4555,20 @@ fn clean_note(note: Option<&str>) -> Option<&str> {
 }
 
 fn ensure_active_app_exists(conn: &Connection, app_id: i64) -> Result<(), String> {
-    let ignored: Option<i64> = conn
+    let row: Option<(i64, String)> = conn
         .query_row(
-            "SELECT is_ignored FROM apps WHERE id = ?1",
+            "SELECT is_ignored, platform FROM apps WHERE id = ?1",
             params![app_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(|e| format!("Check app failed: {}", e))?;
-    match ignored {
+    match row {
         None => Err("目标应用或项目不存在".to_string()),
-        Some(v) if v != 0 => Err("该应用已被加入忽略列表，请先取消忽略后再补录".to_string()),
+        Some((_, platform)) if platform != "windows" => {
+            Err(format!("仅允许为本机 PC (windows) 应用手动补录，当前应用平台为 {}", platform))
+        }
+        Some((v, _)) if v != 0 => Err("该应用已被加入忽略列表，请先取消忽略后再补录".to_string()),
         Some(_) => Ok(()),
     }
 }
@@ -4506,6 +4736,53 @@ fn compute_gaps_and_stats(
     (gaps, preview)
 }
 
+fn record_deleted_remote_tombstone(tx: &Transaction<'_>, segment_id: i64) -> Result<(), String> {
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT device_id, remote_uid FROM usage_segments WHERE id = ?1",
+            params![segment_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("Lookup segment remote_uid failed: {}", e))?;
+    if let Some((device_id, Some(remote_uid))) = row {
+        if device_id != LOCAL_DEVICE_ID && !remote_uid.trim().is_empty() {
+            tx.execute(
+                "INSERT OR IGNORE INTO deleted_remote_segments (device_id, remote_uid, deleted_at)
+                 VALUES (?1, ?2, ?3)",
+                params![device_id, remote_uid, Utc::now().timestamp()],
+            )
+            .map_err(|e| format!("Insert remote segment tombstone failed: {}", e))?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_not_live_db_path(data_dir: &Path, dest_path: &Path) -> Result<(), String> {
+    let canon_dir = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let dest_abs = if dest_path.is_absolute() {
+        if let Some(parent) = dest_path.parent() {
+            let p = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            match dest_path.file_name() {
+                Some(name) => p.join(name),
+                None => dest_path.to_path_buf(),
+            }
+        } else {
+            dest_path.to_path_buf()
+        }
+    } else {
+        dest_path.to_path_buf()
+    };
+    let dest_norm = normalize_path_cmp(&dest_abs);
+    for forbidden in [DB_FILENAME, "timetrace.db-wal", "timetrace.db-shm"] {
+        let live_norm = normalize_path_cmp(&canon_dir.join(forbidden));
+        if dest_norm == live_norm {
+            return Err("导出目标路径不能覆盖正在使用的实时数据库文件".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn overwrite_overlapping_segments(
     tx: &Transaction<'_>,
     range_start: i64,
@@ -4518,6 +4795,7 @@ fn overwrite_overlapping_segments(
     let mut total_removed_seconds = 0i64;
 
     for (id, app_id, s, e, is_manual, note, device_id) in rows {
+        record_deleted_remote_tombstone(tx, *id)?;
         if *s >= range_start && *e <= range_end {
             tx.execute("DELETE FROM usage_segments WHERE id = ?1", params![id])
                 .map_err(|err| format!("Delete segment failed: {}", err))?;
@@ -4971,25 +5249,33 @@ fn normalize_path_cmp(p: &Path) -> String {
         .to_lowercase()
 }
 
-fn copy_dir_if_exists(src: &Path, dst: &Path) {
+fn copy_dir_recursive_if_exists(src: &Path, dst: &Path, overwrite: bool) -> Result<(), String> {
+    if !src.exists() {
+        return Ok(());
+    }
     if !src.is_dir() {
-        return;
+        return Err(format!("源路径不是目录: {:?}", src));
     }
-    if fs::create_dir_all(dst).is_err() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(src) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    fs::create_dir_all(dst).map_err(|e| format!("创建目标目录 {:?} 失败: {}", dst, e))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("读取目录 {:?} 失败: {}", src, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("遍历目录 {:?} 失败: {}", src, e))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("读取文件类型 {:?} 失败: {}", entry.path(), e))?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_file() {
-            let target = dst.join(entry.file_name());
-            if !target.exists() {
-                let _ = fs::copy(&path, &target);
-            }
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive_if_exists(&path, &target, overwrite)?;
+        } else if file_type.is_file() && (overwrite || !target.exists()) {
+            fs::copy(&path, &target)
+                .map_err(|e| format!("复制文件 {:?} -> {:?} 失败: {}", path, target, e))?;
         }
     }
+    Ok(())
 }
 
 fn query_eligible_single_play_ids(conn: &Connection, cutoff_ts: i64) -> Result<Vec<i64>, String> {

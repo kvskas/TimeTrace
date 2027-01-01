@@ -1,5 +1,7 @@
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 
 #[derive(Debug, Clone, Copy)]
 pub enum WinEvent {
@@ -14,22 +16,55 @@ pub enum WinEvent {
 
 static EVENT_TX: OnceLock<Sender<WinEvent>> = OnceLock::new();
 
+pub struct Win32EventHandle {
+    #[cfg(windows)]
+    hwnd: Arc<AtomicIsize>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Win32EventHandle {
+    pub fn shutdown(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+            let raw = self.hwnd.load(Ordering::Acquire);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(windows)]
-pub fn spawn_win32_event_thread(tx: Sender<WinEvent>) {
+pub fn spawn_win32_event_thread(tx: Sender<WinEvent>) -> Win32EventHandle {
     let _ = EVENT_TX.set(tx);
-    std::thread::Builder::new()
+    let hwnd_slot = Arc::new(AtomicIsize::new(0));
+    let hwnd_for_thread = Arc::clone(&hwnd_slot);
+    let join = std::thread::Builder::new()
         .name("timetrace-win32-hooks".to_string())
-        .spawn(|| {
-            run_message_loop();
+        .spawn(move || {
+            run_message_loop(hwnd_for_thread);
         })
         .expect("Failed to spawn Win32 event thread");
+    Win32EventHandle {
+        hwnd: hwnd_slot,
+        join: Some(join),
+    }
 }
 
 #[cfg(not(windows))]
-pub fn spawn_win32_event_thread(_tx: Sender<WinEvent>) {}
+pub fn spawn_win32_event_thread(_tx: Sender<WinEvent>) -> Win32EventHandle {
+    Win32EventHandle { join: None }
+}
 
 #[cfg(windows)]
-fn run_message_loop() {
+fn run_message_loop(hwnd_slot: Arc<AtomicIsize>) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{GUID, PCWSTR};
@@ -45,11 +80,12 @@ fn run_message_loop() {
     };
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-        TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_SYSTEM_FOREGROUND, MSG,
-        PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC, PBT_POWERSETTINGCHANGE, WINEVENT_OUTOFCONTEXT,
-        WINEVENT_SKIPOWNPROCESS, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        PostQuitMessage, RegisterClassW, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE,
+        EVENT_SYSTEM_FOREGROUND, MSG, PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC,
+        PBT_POWERSETTINGCHANGE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+        WM_DESTROY, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
 
     unsafe extern "system" fn win_event_proc(
@@ -120,6 +156,15 @@ fn run_message_loop() {
             return LRESULT(1);
         }
 
+        if msg == WM_CLOSE {
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        if msg == WM_DESTROY {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
@@ -155,6 +200,7 @@ fn run_message_loop() {
         .unwrap_or_default();
 
         if !hwnd.0.is_null() {
+            hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
             let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         }
         let power_handle = if !hwnd.0.is_null() {
@@ -184,6 +230,7 @@ fn run_message_loop() {
             DispatchMessageW(&msg);
         }
 
+        hwnd_slot.store(0, Ordering::Release);
         if !hook.is_invalid() {
             let _ = UnhookWinEvent(hook);
         }
