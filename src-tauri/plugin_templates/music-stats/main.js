@@ -34,6 +34,23 @@
     "uwp:netease",
     "uwp:tencent.qqmusic",
   ];
+  const KNOWN_MUSIC_ANDROID_KEYS = new Set([
+    // Priority players
+    "android:com.tencent.qqmusic",
+    "android:com.apple.android.music",
+    "android:com.spotify.music",
+    // Other common Android players
+    "android:com.netease.cloudmusic",
+    "android:com.luna.music",
+    "android:com.kugou.android",
+    "android:com.kuwo.player",
+    "android:com.salt.music",
+    "android:com.maxmpz.audioplayer",
+    "android:cn.toside.music.mobile",
+    "android:com.miui.player",
+    "android:com.google.android.apps.youtube.music",
+    "android:com.aspiro.tidal",
+  ]);
   const PALETTE = [
     "#6366f1",
     "#10b981",
@@ -51,6 +68,9 @@
 
   const state = {
     theme: "light",
+    devices: [],
+    deviceFilter: "all",
+    activityMatchMode: "cross", // "cross" | "same"
     categories: [],
     apps: [],
     config: {
@@ -88,7 +108,27 @@
   let hourChart = null;
   let trendChart = null;
   let npTimer = null;
+  let dataTimer = null;
+  let reloadDebounceTimer = null;
   let toastTimer = null;
+  let isLoadingData = false;
+  let pendingReload = false;
+  let lastNpSig = "";
+
+  function isModalOpen() {
+    const el = $("settings-modal");
+    return Boolean(el && !el.classList.contains("hidden"));
+  }
+
+  function scheduleDataReload(delayMs = 800) {
+    if (reloadDebounceTimer) clearTimeout(reloadDebounceTimer);
+    reloadDebounceTimer = setTimeout(() => {
+      reloadDebounceTimer = null;
+      if (!isModalOpen()) {
+        void loadAllData();
+      }
+    }, delayMs);
+  }
 
   // ==================== Helpers ====================
 
@@ -175,6 +215,7 @@
     const key = String(app.appKey || "").toLowerCase();
     const exe = String(app.exeName || "").toLowerCase();
     if (KNOWN_MUSIC_EXES.has(key) || KNOWN_MUSIC_EXES.has(exe)) return true;
+    if (KNOWN_MUSIC_ANDROID_KEYS.has(key)) return true;
     for (const prefix of KNOWN_MUSIC_UWP_PREFIXES) {
       if (key.startsWith(prefix)) return true;
     }
@@ -283,7 +324,7 @@
     return state.apps.filter((app) => {
       if (app.isIgnored) return false;
       if (excSet.has(app.id)) return false;
-      return catSet.has(app.categoryId) || incSet.has(app.id);
+      return catSet.has(app.categoryId) || incSet.has(app.id) || isKnownMusicApp(app);
     });
   }
 
@@ -411,42 +452,124 @@
     return sessions;
   }
 
-  function computeAccompanyingActivity(audioUnion, fgSegments, appMap, catMap) {
-    const unionTotal = audioUnion.reduce((acc, [s, e]) => acc + Math.max(0, e - s), 0);
-    if (unionTotal <= 0) {
-      return { total: 0, idleSeconds: 0, categories: [], apps: [] };
+  function subtractCoveredIntervals(start, end, covered) {
+    let pieces = [[start, end]];
+    for (const [cs, ce] of covered) {
+      const next = [];
+      for (const [ps, pe] of pieces) {
+        if (ce <= ps || cs >= pe) {
+          next.push([ps, pe]);
+        } else {
+          if (cs > ps) next.push([ps, cs]);
+          if (ce < pe) next.push([ce, pe]);
+        }
+      }
+      pieces = next;
+      if (pieces.length === 0) break;
     }
+    return pieces;
+  }
 
-    const sortedFg = fgSegments
+  function mergeCoveredInterval(covered, s, e) {
+    covered.push([s, e]);
+    covered.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const out = [covered[0]];
+    for (let i = 1; i < covered.length; i++) {
+      const last = out[out.length - 1];
+      if (covered[i][0] <= last[1]) {
+        if (covered[i][1] > last[1]) last[1] = covered[i][1];
+      } else {
+        out.push(covered[i]);
+      }
+    }
+    return out;
+  }
+
+  function intersectAudioUnionWithForeground(audioUnion, fgList, appSeconds, catSeconds, appMap) {
+    const unionTotal = audioUnion.reduce((acc, [s, e]) => acc + Math.max(0, e - s), 0);
+    if (unionTotal <= 0) return { unionTotal: 0, coveredTotal: 0 };
+
+    const sortedFg = fgList
       .filter((s) => s.endTs > s.startTs)
       .slice()
-      .sort((a, b) => a.startTs - b.startTs);
+      .sort((a, b) => {
+        if (a.startTs !== b.startTs) return a.startTs - b.startTs;
+        const aLocal = (a.deviceId || "local") === "local" ? 0 : 1;
+        const bLocal = (b.deviceId || "local") === "local" ? 0 : 1;
+        return aLocal - bLocal;
+      });
 
-    const catSeconds = new Map();
-    const appSeconds = new Map();
     let coveredTotal = 0;
-
     let fgIdx = 0;
     for (const [as, ae] of audioUnion) {
       while (fgIdx < sortedFg.length && sortedFg[fgIdx].endTs <= as) {
         fgIdx += 1;
       }
+      let covered = [];
       let j = fgIdx;
       while (j < sortedFg.length && sortedFg[j].startTs < ae) {
         const fg = sortedFg[j];
         const os = Math.max(as, fg.startTs);
         const oe = Math.min(ae, fg.endTs);
         if (oe > os) {
-          const dur = oe - os;
-          coveredTotal += dur;
-          appSeconds.set(fg.appId, (appSeconds.get(fg.appId) || 0) + dur);
-          const app = appMap.get(fg.appId);
-          if (app) {
-            catSeconds.set(app.categoryId, (catSeconds.get(app.categoryId) || 0) + dur);
+          const uncoveredPieces = subtractCoveredIntervals(os, oe, covered);
+          let dur = 0;
+          for (const [us, ue] of uncoveredPieces) {
+            dur += ue - us;
+          }
+          if (dur > 0) {
+            coveredTotal += dur;
+            appSeconds.set(fg.appId, (appSeconds.get(fg.appId) || 0) + dur);
+            const app = appMap.get(fg.appId);
+            if (app) {
+              catSeconds.set(app.categoryId, (catSeconds.get(app.categoryId) || 0) + dur);
+            }
+            covered = mergeCoveredInterval(covered, os, oe);
           }
         }
         j += 1;
       }
+    }
+    return { unionTotal, coveredTotal };
+  }
+
+  function computeAccompanyingActivity(audioSegs, fgSegments, appMap, catMap, matchMode) {
+    const catSeconds = new Map();
+    const appSeconds = new Map();
+    let unionTotal = 0;
+    let coveredTotal = 0;
+
+    if (matchMode === "same") {
+      const audioByDev = new Map();
+      for (const s of audioSegs) {
+        if (s.durationSeconds <= 0) continue;
+        const dev = s.deviceId || "local";
+        if (!audioByDev.has(dev)) audioByDev.set(dev, []);
+        audioByDev.get(dev).push(s);
+      }
+      const fgByDev = new Map();
+      for (const fg of fgSegments) {
+        if (fg.endTs <= fg.startTs) continue;
+        const dev = fg.deviceId || "local";
+        if (!fgByDev.has(dev)) fgByDev.set(dev, []);
+        fgByDev.get(dev).push(fg);
+      }
+      for (const [dev, devAudio] of audioByDev.entries()) {
+        const devUnion = mergeIntervals(devAudio);
+        const devFg = fgByDev.get(dev) || [];
+        const res = intersectAudioUnionWithForeground(devUnion, devFg, appSeconds, catSeconds, appMap);
+        unionTotal += res.unionTotal;
+        coveredTotal += res.coveredTotal;
+      }
+    } else {
+      const audioUnion = mergeIntervals(audioSegs);
+      const res = intersectAudioUnionWithForeground(audioUnion, fgSegments, appSeconds, catSeconds, appMap);
+      unionTotal = res.unionTotal;
+      coveredTotal = res.coveredTotal;
+    }
+
+    if (unionTotal <= 0) {
+      return { total: 0, idleSeconds: 0, categories: [], apps: [] };
     }
 
     const idleSeconds = Math.max(0, unionTotal - coveredTotal);
@@ -700,10 +823,13 @@
       .map(([day, seconds]) => ({ day, seconds }));
 
     const activity = computeAccompanyingActivity(
-      filteredUnion.length > 0 ? filteredUnion : allUnion,
+      filteredSegs.length > 0 ? filteredSegs : state.audioSegments,
       state.fgSegments,
       appMap,
-      catMap
+      catMap,
+      state.devices.length > 1 && state.deviceFilter === "all"
+        ? state.activityMatchMode
+        : "cross"
     );
 
     const mediaFiltered = state.mediaPlays.filter((p) => {
@@ -773,15 +899,72 @@
     }
   }
 
+  function renderActivityModeToggle() {
+    const el = $("activity-mode-toggle");
+    if (!el) return;
+    const show = Array.isArray(state.devices) && state.devices.length > 1 && state.deviceFilter === "all";
+    el.classList.toggle("hidden", !show);
+    if (show) {
+      el.querySelectorAll(".seg-btn").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.mode === state.activityMatchMode);
+      });
+    }
+  }
+
+  function renderDeviceFilterBar() {
+    renderActivityModeToggle();
+    const el = $("device-filter-toggle");
+    if (!el) return;
+    if (!Array.isArray(state.devices) || state.devices.length <= 1) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    el.classList.remove("hidden");
+    const items = [{ id: "all", name: "全部设备" }].concat(
+      state.devices.map((d) => ({ id: d.id, name: d.name }))
+    );
+    el.innerHTML = items
+      .map(
+        (d) =>
+          `<button type="button" data-device="${escapeHtml(d.id)}" class="seg-btn ${
+            state.deviceFilter === d.id ? "active" : ""
+          }">${escapeHtml(d.name)}</button>`
+      )
+      .join("");
+    el.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.deviceFilter = btn.dataset.device || "all";
+        state.selectedAppId = null;
+        void loadAllData();
+      });
+    });
+  }
+
   async function loadAllData() {
+    if (isLoadingData) {
+      pendingReload = true;
+      return;
+    }
+    isLoadingData = true;
     try {
-      const [categories, apps, savedCfg] = await Promise.all([
+      const [categories, apps, savedCfg, devices] = await Promise.all([
         TT.getCategories(),
         TT.getApps(true),
         TT.storage.get(),
+        typeof TT.getDevices === "function" ? TT.getDevices().catch(() => []) : Promise.resolve([]),
       ]);
       state.categories = Array.isArray(categories) ? categories : [];
       state.apps = Array.isArray(apps) ? apps : [];
+      state.devices = Array.isArray(devices) ? devices : [];
+      if (
+        state.deviceFilter !== "all" &&
+        !state.devices.some((d) => d.id === state.deviceFilter)
+      ) {
+        state.deviceFilter = "all";
+      }
+      renderDeviceFilterBar();
+
       state.config = normalizeConfig(savedCfg);
       if (!savedCfg) {
         await TT.storage.set(state.config);
@@ -791,6 +974,7 @@
       const bounds = getRangeBounds();
       const poolApps = getMusicPoolApps(state.config);
       const poolIds = poolApps.map((a) => a.id);
+      const activeDeviceId = state.deviceFilter === "all" ? null : state.deviceFilter;
 
       let audioSegs = [];
       let mediaPlays = [];
@@ -799,11 +983,13 @@
           startTs: bounds.startTs,
           endTs: bounds.endTs,
           appIds: null,
+          deviceId: activeDeviceId,
         });
         mediaPlays = await TT.queryMediaPlays({
           startTs: bounds.startTs,
           endTs: bounds.endTs,
           appIds: null,
+          deviceId: activeDeviceId,
         });
       } else if (poolIds.length > 0) {
         [audioSegs, mediaPlays] = await Promise.all([
@@ -811,11 +997,13 @@
             startTs: bounds.startTs,
             endTs: bounds.endTs,
             appIds: poolIds,
+            deviceId: activeDeviceId,
           }),
           TT.queryMediaPlays({
             startTs: bounds.startTs,
             endTs: bounds.endTs,
             appIds: poolIds,
+            deviceId: activeDeviceId,
           }),
         ]);
       }
@@ -824,6 +1012,7 @@
         startTs: bounds.startTs,
         endTs: bounds.endTs,
         appIds: null,
+        deviceId: activeDeviceId,
       });
 
       state.audioSegments = Array.isArray(audioSegs) ? audioSegs : [];
@@ -846,13 +1035,27 @@
       render();
     } catch (err) {
       showToast(`读取数据失败: ${err.message || err}`);
+    } finally {
+      isLoadingData = false;
+      if (pendingReload) {
+        pendingReload = false;
+        scheduleDataReload(250);
+      }
     }
   }
 
   async function pollNowPlaying() {
     try {
-      const np = await TT.getNowPlaying();
+      const deviceId = state.deviceFilter === "all" ? null : state.deviceFilter;
+      const np = await TT.getNowPlaying({ deviceId });
       state.nowPlaying = np || null;
+      const sig = np && np.isPlaying && np.title
+        ? `${np.deviceId || ""}|${np.sourceAppId || ""}|${np.title}|${np.artist || ""}|1`
+        : "idle";
+      if (lastNpSig && lastNpSig !== sig) {
+        scheduleDataReload(800);
+      }
+      lastNpSig = sig;
       renderNowPlaying();
     } catch (_) {}
   }
@@ -873,7 +1076,11 @@
     if (np && np.isPlaying && np.title) {
       card.classList.add("is-playing");
       dotLabel.textContent = "正在播放";
-      appBadge.textContent = np.appName || np.appKey || "音乐播放器";
+      const baseAppName = np.appName || np.appKey || "音乐播放器";
+      appBadge.textContent =
+        np.deviceName && np.deviceId && np.deviceId !== "local"
+          ? `${baseAppName} · ${np.deviceName}`
+          : baseAppName;
       appBadge.classList.remove("hidden");
       titleEl.textContent = np.title;
       const parts = [];
@@ -904,8 +1111,8 @@
       const poolCount = getMusicPoolApps(state.config).length;
       metaEl.textContent =
         poolCount > 0
-          ? `已监听 ${poolCount} 个音乐池应用（SMTC），单曲播放满 10 秒自动归档封面与曲目。`
-          : "当前音乐池为空，请点击「音乐池与设置」勾选桌面音乐播放器。";
+          ? `已监听 ${poolCount} 个音乐池应用（PC SMTC / 已配对手机实时推送），单曲满 10 秒自动归档。`
+          : "当前音乐池为空，请点击「音乐池与设置」勾选音乐播放器。";
       coverEl.innerHTML = `<div class="disc-placeholder">♪</div>`;
       eqEl.classList.add("hidden");
       elapsedEl.classList.add("hidden");
@@ -1658,12 +1865,13 @@
         const isExc = excSet.has(app.id);
         const effectiveIn = !isExc && (inCat || isInc);
         const hint = isKnownMusicApp(app) ? " · 推荐播放器" : "";
+        const plat = app.platform === "android" || String(app.appKey || "").startsWith("android:") ? " [Android]" : "";
         return `
           <div class="pool-app-row">
             <div class="pool-app-info">
               ${renderIconHtml(app, false)}
               <div style="min-width:0;">
-                <div class="pool-app-name">${escapeHtml(app.effectiveName || app.displayName)}</div>
+                <div class="pool-app-name">${escapeHtml(app.effectiveName || app.displayName)}${escapeHtml(plat)}</div>
                 <div class="pool-app-sub">${escapeHtml(app.exeName)} · ${escapeHtml(app.categoryName)}${hint}</div>
               </div>
             </div>
@@ -1724,6 +1932,15 @@
   // ==================== Events ====================
 
   function bindEvents() {
+    document.querySelectorAll("#activity-mode-toggle .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.activityMatchMode = btn.dataset.mode === "same" ? "same" : "cross";
+        renderActivityModeToggle();
+        state.computed = computeAnalytics();
+        render();
+      });
+    });
+
     document.querySelectorAll("#view-mode-toggle .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.viewMode = btn.dataset.view;
@@ -1947,9 +2164,27 @@
     bindEvents();
     await loadAllData();
     await pollNowPlaying();
+    if (typeof TT.onDataUpdated === "function") {
+      TT.onDataUpdated(() => {
+        if (!isModalOpen()) scheduleDataReload(300);
+        void pollNowPlaying();
+      });
+    }
+    if (typeof TT.onNowPlayingUpdated === "function") {
+      TT.onNowPlayingUpdated(() => {
+        void pollNowPlaying();
+      });
+    }
     npTimer = setInterval(pollNowPlaying, 3000);
+    dataTimer = setInterval(() => {
+      if (!document.hidden && !isModalOpen()) {
+        void loadAllData();
+      }
+    }, 15000);
     window.addEventListener("beforeunload", () => {
       if (npTimer) clearInterval(npTimer);
+      if (dataTimer) clearInterval(dataTimer);
+      if (reloadDebounceTimer) clearTimeout(reloadDebounceTimer);
     });
   }
 

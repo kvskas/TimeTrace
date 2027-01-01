@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { AppIcon } from "../components/AppIcon";
+import { MobileSyncSection } from "../components/MobileSyncSection";
 import type {
   AppInfo,
   AppSettings,
@@ -32,6 +33,7 @@ import type {
   BackupSettings,
   DeleteRangePreset,
   DeleteRangePreview,
+  DeviceInfo,
   MigrateMode,
   PatinaImportPreview,
   PatinaImportResult,
@@ -124,6 +126,8 @@ export function SettingsPage({
   );
   const [delEndStr, setDelEndStr] = useState<string>(() => toDateTimeLocalValue(defaultEnd));
   const [delAppIds, setDelAppIds] = useState<number[]>([]);
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [delDeviceId, setDelDeviceId] = useState<string>("local");
   const [delPreview, setDelPreview] = useState<DeleteRangePreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -174,8 +178,12 @@ export function SettingsPage({
   const loadApps = useCallback(async () => {
     setLoadingApps(true);
     try {
-      const list = await api.listApps(true);
+      const [list, devList] = await Promise.all([
+        api.listApps(true),
+        api.listDevices(),
+      ]);
       setApps(list);
+      setDevices(devList);
     } catch (e) {
       onNotify(`加载应用列表失败: ${String(e)}`, "error");
     } finally {
@@ -214,6 +222,7 @@ export function SettingsPage({
     setDelStartStr(toDateTimeLocalValue(deletePreset.startTs));
     setDelEndStr(toDateTimeLocalValue(deletePreset.endTs));
     setDelAppIds(deletePreset.appId ? [deletePreset.appId] : []);
+    setDelDeviceId(deletePreset.deviceId ?? "local");
     setDelPreview(null);
     setTimeout(() => {
       deleteSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -340,7 +349,8 @@ export function SettingsPage({
       const preview = await api.previewDeleteRange(
         startTs,
         endTs,
-        delAppIds.length > 0 ? delAppIds : null
+        delAppIds.length > 0 ? delAppIds : null,
+        devices.length > 1 ? delDeviceId : null
       );
       setDelPreview(preview);
     } catch (e) {
@@ -362,7 +372,8 @@ export function SettingsPage({
       const result = await api.executeDeleteRange(
         startTs,
         endTs,
-        delAppIds.length > 0 ? delAppIds : null
+        delAppIds.length > 0 ? delAppIds : null,
+        devices.length > 1 ? delDeviceId : null
       );
       setDelPreview(null);
       onClearDeletePreset();
@@ -987,6 +998,24 @@ export function SettingsPage({
             限定应用（留空表示删除该时间段内的全部应用记录）
           </label>
           <div className="flex flex-wrap items-center gap-2">
+            {devices.length > 1 && (
+              <select
+                value={delDeviceId}
+                onChange={(e) => {
+                  setDelDeviceId(e.target.value);
+                  setDelPreview(null);
+                }}
+                aria-label="限定设备"
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              >
+                {devices.map((dev) => (
+                  <option key={dev.id} value={dev.id}>
+                    {dev.name}
+                  </option>
+                ))}
+                <option value="all">全部设备（含手机）</option>
+              </select>
+            )}
             <select
               value={delAppIds[0] ?? ""}
               onChange={(e) => {
@@ -1500,6 +1529,9 @@ export function SettingsPage({
           </div>
         </div>
       </section>
+
+      {/* Mobile Companion Sync */}
+      <MobileSyncSection onDataReloaded={onDataReloaded} onNotify={onNotify} />
 
       {/* 6. Quit App */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">

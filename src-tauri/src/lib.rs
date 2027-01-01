@@ -6,6 +6,7 @@ pub mod media_covers;
 pub mod models;
 pub mod patina_import;
 pub mod plugins;
+pub mod sync_server;
 pub mod tracker;
 
 use commands::AppState;
@@ -13,6 +14,7 @@ use db::Database;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use sync_server::LanSyncController;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
@@ -48,6 +50,8 @@ pub fn run() {
 
     let data_dir = bootstrap::resolve_data_dir().expect("Failed to resolve TimeTrace data directory");
     let db = Arc::new(Database::open(data_dir).expect("Failed to initialize TimeTrace database"));
+    let _ = plugins::sync_outdated_builtin_plugins(&db.data_dir());
+    let _ = db.deduplicate_media_covers(None);
     let _ = db.maybe_run_scheduled_media_cleanup(chrono::Utc::now().timestamp(), None);
     let _ = db.maybe_run_scheduled_backup(chrono::Utc::now().timestamp());
     let initial_settings = db
@@ -64,9 +68,16 @@ pub fn run() {
         Arc::clone(&db),
         initial_settings.idle_threshold_minutes,
     ));
+    let sync_server = Arc::new(LanSyncController::new(Arc::clone(&db)));
+    if db.get_lan_sync_auto_start().unwrap_or(false) {
+        if let Err(err) = sync_server.start(None, None) {
+            log::warn!("Auto-start LAN sync server failed: {}", err);
+        }
+    }
     commands::sync_plugin_tracking_state(&db, &tracker);
 
     let tracker_for_exit = Arc::clone(&tracker);
+    let sync_server_for_exit = Arc::clone(&sync_server);
     let show_tray_initial = initial_settings.show_tray_icon;
 
     let app = tauri::Builder::default()
@@ -77,6 +88,7 @@ pub fn run() {
         .manage(AppState {
             db: Arc::clone(&db),
             tracker: Arc::clone(&tracker),
+            sync_server: Arc::clone(&sync_server),
             tray_pause_item: Mutex::new(None),
             allow_exit: Arc::clone(&allow_exit),
         })
@@ -99,6 +111,16 @@ pub fn run() {
                 let _ = app_handle_for_cb.emit("tracking-status-changed", paused);
             });
 
+            let app_handle_for_sync = app.handle().clone();
+            sync_server.set_on_sync_completed(move |result| {
+                let _ = app_handle_for_sync.emit("device-sync-completed", result);
+            });
+
+            let app_handle_for_np = app.handle().clone();
+            sync_server.set_on_now_playing_updated(move |info| {
+                let _ = app_handle_for_np.emit("now-playing-updated", info);
+            });
+
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
                 .tooltip("TimeTrace - 电脑使用时间记录")
@@ -117,6 +139,7 @@ pub fn run() {
                     "quit" => {
                         if let Some(state) = app.try_state::<AppState>() {
                             state.allow_exit.store(true, Ordering::SeqCst);
+                            state.sync_server.shutdown();
                             state.tracker.shutdown();
                         }
                         app.exit(0);
@@ -213,6 +236,15 @@ pub fn run() {
             commands::preview_plugin_media_cleanup,
             commands::run_plugin_media_cleanup,
             commands::open_plugins_dir,
+            commands::list_devices,
+            commands::rename_device,
+            commands::delete_device_data,
+            commands::get_lan_sync_status,
+            commands::start_lan_sync_server,
+            commands::stop_lan_sync_server,
+            commands::set_lan_sync_auto_start,
+            commands::reset_sync_token,
+            commands::import_offline_sync_file,
             commands::quit_app,
         ])
         .build(tauri::generate_context!())
@@ -224,6 +256,7 @@ pub fn run() {
             if !allow_exit_for_run.load(Ordering::SeqCst) {
                 api.prevent_exit();
             } else {
+                sync_server_for_exit.shutdown();
                 tracker_for_exit.shutdown();
             }
         }

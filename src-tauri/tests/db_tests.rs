@@ -528,14 +528,14 @@ fn test_manual_segment_fill_gaps_overwrite_edit_delete_and_csv() {
     assert_eq!((cross_day1.start_ts, cross_day1.end_ts), (85800, 86400));
     assert_eq!((cross_day1.raw_start_ts, cross_day1.raw_end_ts), (85800, 87000));
 
-    // CSV export includes 来源 and 备注
+    // CSV export includes 来源, 设备 and 备注
     let csv_path = dir.join("export.csv");
     let exported = db.export_csv(&csv_path, Some(0), Some(90000)).unwrap();
     assert!(exported >= 4);
     let csv_text = fs::read_to_string(&csv_path).unwrap();
-    assert!(csv_text.contains("来源,备注"));
-    assert!(csv_text.contains("手动,覆盖更新"));
-    assert!(csv_text.contains("自动,写后端代码"));
+    assert!(csv_text.contains("来源,设备,备注"));
+    assert!(csv_text.contains("手动,本机电脑,覆盖更新"));
+    assert!(csv_text.contains("自动,本机电脑,写后端代码"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1004,6 +1004,39 @@ fn test_music_stats_plugin_template_and_capabilities() {
         (true, true)
     );
 
+    // Simulate an older v1.0.0 installed music-stats plugin with user settings in plugin_data
+    let plugin_dir = dir.join("plugins").join("music-stats");
+    let old_manifest = r#"{
+  "id": "music-stats",
+  "name": "音乐时间统计",
+  "version": "1.0.0",
+  "description": "old",
+  "author": "TimeTrace",
+  "icon": "music",
+  "entry": "index.html",
+  "permissions": ["categories:read","apps:read","segments:read","audio:read","media:read","storage"],
+  "libs": ["echarts"]
+}"#;
+    fs::write(plugin_dir.join("manifest.json"), old_manifest).unwrap();
+    fs::write(plugin_dir.join("main.js"), "// old main.js").unwrap();
+    let user_cfg = serde_json::json!({ "mergeGapMinutes": 15, "includedAppIds": [425] });
+    plugins::set_plugin_storage(&dir, "music-stats", &user_cfg).unwrap();
+
+    let upgraded = plugins::sync_outdated_builtin_plugins(&dir);
+    assert_eq!(upgraded, vec!["music-stats".to_string()]);
+    let updated_main = fs::read_to_string(plugin_dir.join("main.js")).unwrap();
+    assert!(updated_main.contains("KNOWN_MUSIC_ANDROID_KEYS"));
+    assert!(updated_main.contains("activityMatchMode"));
+    let updated_manifest = fs::read_to_string(plugin_dir.join("manifest.json")).unwrap();
+    assert!(updated_manifest.contains("\"version\": \"1.2.0\""));
+    // User plugin_data must remain untouched
+    assert_eq!(
+        plugins::get_plugin_storage(&dir, "music-stats").unwrap(),
+        user_cfg
+    );
+    // Calling again is a no-op
+    assert!(plugins::sync_outdated_builtin_plugins(&dir).is_empty());
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1376,6 +1409,798 @@ fn test_manual_backup_delete_and_restore_with_safety_snapshot() {
         .unwrap()
         .iter()
         .any(|b| b.file_name == snap1.file_name));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn minimal_valid_png_bytes() -> Vec<u8> {
+    use base64::Engine;
+    // 1x1 red PNG
+    base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+        .unwrap()
+}
+
+fn sample_xiaomi_sync_payload(cover_key: &str, cover_b64: &str) -> timetrace_lib::models::SyncPayload {
+    use std::collections::HashMap;
+    use timetrace_lib::models::{
+        SyncAppItem, SyncDeviceMeta, SyncMediaPlayItem, SyncPayload, SyncUsageSegmentItem,
+    };
+
+    let mut covers = HashMap::new();
+    if !cover_key.is_empty() && !cover_b64.is_empty() {
+        covers.insert(cover_key.to_string(), cover_b64.to_string());
+    }
+
+    SyncPayload {
+        protocol_version: 1,
+        device: SyncDeviceMeta {
+            id: "android-xiaomi-1".to_string(),
+            name: "Xiaomi 14".to_string(),
+            platform: "android".to_string(),
+            model: "23127PN0CC".to_string(),
+        },
+        apps: vec![
+            SyncAppItem {
+                app_key: "android:com.tencent.qqmusic".to_string(),
+                package_name: "com.tencent.qqmusic".to_string(),
+                display_name: "QQ音乐".to_string(),
+                icon_base64: None,
+            },
+            SyncAppItem {
+                app_key: "android:com.apple.android.music".to_string(),
+                package_name: "com.apple.android.music".to_string(),
+                display_name: "Apple Music".to_string(),
+                icon_base64: None,
+            },
+            SyncAppItem {
+                app_key: "android:com.spotify.music".to_string(),
+                package_name: "com.spotify.music".to_string(),
+                display_name: "Spotify".to_string(),
+                icon_base64: None,
+            },
+        ],
+        usage_segments: vec![
+            SyncUsageSegmentItem {
+                remote_uid: "u-qq-1".to_string(),
+                app_key: "com.tencent.qqmusic".to_string(),
+                start_ts: 1000,
+                end_ts: 1600,
+            },
+            SyncUsageSegmentItem {
+                remote_uid: "u-am-1".to_string(),
+                app_key: "android:com.apple.android.music".to_string(),
+                start_ts: 2000,
+                end_ts: 2300,
+            },
+        ],
+        media_plays: vec![
+            SyncMediaPlayItem {
+                remote_uid: "m-qq-1".to_string(),
+                app_key: "android:com.tencent.qqmusic".to_string(),
+                source_app_id: "com.tencent.qqmusic".to_string(),
+                title: "晴天".to_string(),
+                artist: "周杰伦".to_string(),
+                album: "叶惠美".to_string(),
+                cover_hash: Some(cover_key.to_string()),
+                start_ts: 1010,
+                end_ts: 1280,
+                also_record_audio_segment: Some(true),
+            },
+            SyncMediaPlayItem {
+                remote_uid: "m-short".to_string(),
+                app_key: "android:com.spotify.music".to_string(),
+                source_app_id: "com.spotify.music".to_string(),
+                title: "Too Short".to_string(),
+                artist: "Skip".to_string(),
+                album: "".to_string(),
+                cover_hash: None,
+                start_ts: 1500,
+                end_ts: 1505, // < 10s, should be ignored
+                also_record_audio_segment: Some(true),
+            },
+        ],
+        covers,
+    }
+}
+
+#[test]
+fn test_multi_device_migration_and_default_local_device() {
+    let dir = temp_db_dir("multi_device_migrate");
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join(DB_FILENAME);
+
+    // Seed an old-schema DB without devices table, apps.platform, device_id, or remote_uid.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                color TEXT NOT NULL,
+                is_system INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE apps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_key TEXT NOT NULL UNIQUE,
+                exe_name TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                custom_alias TEXT,
+                exe_path TEXT,
+                icon_base64 TEXT,
+                category_id INTEGER NOT NULL REFERENCES categories(id),
+                is_ignored INTEGER NOT NULL DEFAULT 0,
+                first_seen_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL
+            );
+            CREATE TABLE usage_segments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+                start_ts INTEGER NOT NULL,
+                end_ts INTEGER NOT NULL
+            );
+            CREATE TABLE audio_segments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_id INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+                start_ts INTEGER NOT NULL,
+                end_ts INTEGER NOT NULL
+            );
+            CREATE TABLE media_plays (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_id INTEGER REFERENCES apps(id) ON DELETE SET NULL,
+                source_app_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL DEFAULT '',
+                album TEXT NOT NULL DEFAULT '',
+                cover_hash TEXT,
+                start_ts INTEGER NOT NULL,
+                end_ts INTEGER NOT NULL
+            );
+            CREATE TABLE settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            INSERT INTO categories (id, name, color, is_system, sort_order, created_at) VALUES (1, '未分类', '#94A3B8', 1, 999, 100);
+            INSERT INTO apps (id, app_key, exe_name, display_name, category_id, is_ignored, first_seen_at, last_seen_at)
+                VALUES (1, 'code.exe', 'code.exe', 'VS Code', 1, 0, 100, 500);
+            INSERT INTO usage_segments (app_id, start_ts, end_ts) VALUES (1, 100, 500);",
+        )
+        .unwrap();
+    }
+
+    // Reopen twice to verify idempotent migration
+    let db = Database::open(dir.clone()).unwrap();
+    let devices = db.list_devices().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].id, "local");
+    assert_eq!(devices[0].platform, "windows");
+    assert_eq!(devices[0].total_seconds, 400);
+
+    let apps = db.list_apps(true).unwrap();
+    assert_eq!(apps[0].platform, "windows");
+
+    drop(db);
+    let db2 = Database::open(dir.clone()).unwrap();
+    let segs = db2.get_timeline_segments(0, 1000).unwrap();
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].device_id, "local");
+    assert_eq!(segs[0].platform, "windows");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_device_sync_import_idempotency_and_category_preservation() {
+    use base64::Engine;
+    use timetrace_lib::media_covers;
+
+    let dir = temp_db_dir("sync_idempotent");
+    let db = Database::open(dir.clone()).unwrap();
+
+    let png_bytes = minimal_valid_png_bytes();
+    let hash = format!("{}.png", media_covers::compute_content_hash_hex(&png_bytes));
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let payload = sample_xiaomi_sync_payload(&hash, &b64);
+
+    assert_eq!(db.check_missing_covers(&[hash.clone()]), vec![hash.clone()]);
+
+    let res1 = db.import_device_sync_payload(&payload).unwrap();
+    assert_eq!(res1.inserted_usage_segments, 2);
+    assert_eq!(res1.skipped_duplicate_usage_segments, 0);
+    assert_eq!(res1.inserted_media_plays, 1);
+    assert_eq!(res1.inserted_audio_segments, 1);
+    assert_eq!(res1.saved_covers, 1);
+    assert!(db.check_missing_covers(&[hash.clone()]).is_empty());
+
+    // User categorizes and renames QQ Music on PC
+    let apps = db.list_apps(true).unwrap();
+    let qq = apps
+        .iter()
+        .find(|a| a.app_key == "android:com.tencent.qqmusic")
+        .unwrap();
+    let ent_cat = db
+        .list_categories()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "娱乐")
+        .unwrap();
+    db.assign_app_category(&[qq.id], ent_cat.id).unwrap();
+    db.set_app_alias(qq.id, Some("手机QQ音乐")).unwrap();
+
+    // Re-import exact same payload -> strictly idempotent, user edits preserved
+    let res2 = db.import_device_sync_payload(&payload).unwrap();
+    assert_eq!(res2.inserted_usage_segments, 0);
+    assert_eq!(res2.skipped_duplicate_usage_segments, 2);
+    assert_eq!(res2.inserted_media_plays, 0);
+    assert_eq!(res2.skipped_duplicate_media_plays, 1);
+    assert_eq!(res2.inserted_audio_segments, 0);
+
+    let qq_after = db
+        .list_apps(true)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.app_key == "android:com.tencent.qqmusic")
+        .unwrap();
+    assert_eq!(qq_after.category_id, ent_cat.id);
+    assert_eq!(qq_after.custom_alias.as_deref(), Some("手机QQ音乐"));
+
+    // Delete device clears synced segments/media/covers
+    db.delete_device_data("android-xiaomi-1").unwrap();
+    assert_eq!(db.list_devices().unwrap().len(), 1);
+    assert!(db.query_media_plays(None, None, None).unwrap().is_empty());
+    assert!(db.query_audio_segments_lightweight(None, None, None).unwrap().is_empty());
+    assert_eq!(db.check_missing_covers(&[hash.clone()]), vec![hash]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_multi_device_stats_sum_and_device_filtering() {
+    let dir = temp_db_dir("multi_stats");
+    let db = Database::open(dir.clone()).unwrap();
+
+    let (pc_app, _) = db
+        .upsert_app("code.exe", "code.exe", "VS Code", None, None, 1000)
+        .unwrap();
+    // Overlapping PC segment [1000, 1600] (600s)
+    db.insert_segment(pc_app, 1000, 1600).unwrap();
+
+    // Android segments: [1000, 1600] (600s) + [2000, 2300] (300s) = 900s
+    let payload = sample_xiaomi_sync_payload("", "");
+    db.import_device_sync_payload(&payload).unwrap();
+
+    // All devices: direct sum = 600 + 900 = 1500s
+    let all = db.get_home_stats_for_device(0, 5000, None).unwrap();
+    assert_eq!(all.total_seconds, 1500);
+    assert_eq!(all.by_device.len(), 2);
+    assert_eq!(all.by_device[0].device_id, "android-xiaomi-1");
+    assert_eq!(all.by_device[0].duration_seconds, 900);
+    assert_eq!(all.by_device[1].device_id, "local");
+    assert_eq!(all.by_device[1].duration_seconds, 600);
+
+    let pc_only = db.get_home_stats_for_device(0, 5000, Some("local")).unwrap();
+    assert_eq!(pc_only.total_seconds, 600);
+
+    let phone_only = db
+        .get_home_stats_for_device(0, 5000, Some("android-xiaomi-1"))
+        .unwrap();
+    assert_eq!(phone_only.total_seconds, 900);
+
+    let phone_media = db
+        .query_media_plays_for_device(None, None, None, Some("android-xiaomi-1"))
+        .unwrap();
+    assert_eq!(phone_media.len(), 1);
+    let pc_media = db
+        .query_media_plays_for_device(None, None, None, Some("local"))
+        .unwrap();
+    assert!(pc_media.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_manual_segment_isolation_from_android_segments() {
+    let dir = temp_db_dir("manual_isolate");
+    let db = Database::open(dir.clone()).unwrap();
+
+    let payload = sample_xiaomi_sync_payload("", "");
+    db.import_device_sync_payload(&payload).unwrap();
+
+    let (pc_app, _) = db
+        .upsert_app("notepad.exe", "notepad.exe", "Notepad", None, None, 1000)
+        .unwrap();
+
+    // Overwrite manual segment on PC covering exact Android segment range [1000, 1600]
+    let res = db
+        .add_manual_segment(pc_app, 1000, 1600, Some("PC笔记"), ConflictMode::Overwrite)
+        .unwrap();
+    assert_eq!(res.inserted_segments, 1);
+    assert_eq!(res.deleted_segments, 0);
+
+    // Android segment [1000, 1600] must remain completely untouched
+    let phone_segs = db
+        .get_timeline_segments_for_device(0, 5000, Some("android-xiaomi-1"))
+        .unwrap();
+    assert_eq!(phone_segs.len(), 2);
+    assert_eq!((phone_segs[0].start_ts, phone_segs[0].end_ts), (1000, 1600));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_lan_sync_http_endpoints() {
+    use base64::Engine;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use timetrace_lib::media_covers;
+    use timetrace_lib::sync_server::LanSyncController;
+
+    fn http_call(
+        port: u16,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {}\r\n", t))
+            .unwrap_or_default();
+        let req = format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            method,
+            path,
+            port,
+            auth,
+            body.as_bytes().len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let status = resp
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let resp_body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        (status, resp_body.to_string())
+    }
+
+    let dir = temp_db_dir("lan_http");
+    let db = Arc::new(Database::open(dir.clone()).unwrap());
+    let server = LanSyncController::new(Arc::clone(&db));
+    let port = server.start_bound_for_test("127.0.0.1:0").unwrap();
+    let token = db.get_or_create_sync_token().unwrap();
+
+    // Missing token -> 401
+    let (code_unauth, _) = http_call(port, "GET", "/api/v1/ping", None, "");
+    assert_eq!(code_unauth, 401);
+
+    // Valid token ping -> 200
+    let (code_ping, body_ping) = http_call(port, "GET", "/api/v1/ping", Some(&token), "");
+    assert_eq!(code_ping, 200);
+    assert!(body_ping.contains("\"protocolVersion\":1"));
+
+    // Cover check -> reports missing
+    let png_bytes = minimal_valid_png_bytes();
+    let hash = format!("{}.png", media_covers::compute_content_hash_hex(&png_bytes));
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let check_body = serde_json::json!({ "hashes": [hash] }).to_string();
+    let (code_check, body_check) =
+        http_call(port, "POST", "/api/v1/sync/covers/check", Some(&token), &check_body);
+    assert_eq!(code_check, 200);
+    assert!(body_check.contains(&hash));
+
+    // Push sync payload -> 200
+    let payload_json = serde_json::to_string(&sample_xiaomi_sync_payload(&hash, &b64)).unwrap();
+    let (code_push, body_push) =
+        http_call(port, "POST", "/api/v1/sync/push", Some(&token), &payload_json);
+    assert_eq!(code_push, 200);
+    assert!(body_push.contains("\"insertedUsageSegments\":2"));
+    assert!(body_push.contains("\"insertedMediaPlays\":1"));
+
+    // Cover check after push -> empty missing
+    let (code_check2, body_check2) =
+        http_call(port, "POST", "/api/v1/sync/covers/check", Some(&token), &check_body);
+    assert_eq!(code_check2, 200);
+    assert!(body_check2.contains("\"missing\":[]"));
+
+    // Split-packet write regression test (headers and body sent separately)
+    let mut split_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let split_headers = format!(
+        "POST /api/v1/sync/covers/check HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        port,
+        token,
+        check_body.as_bytes().len()
+    );
+    split_stream.write_all(split_headers.as_bytes()).unwrap();
+    split_stream.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    split_stream.write_all(check_body.as_bytes()).unwrap();
+    split_stream.flush().unwrap();
+    let mut split_resp = String::new();
+    split_stream.read_to_string(&mut split_resp).unwrap();
+    let split_status = split_resp
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    assert_eq!(split_status, 200, "split-packet response: {}", split_resp);
+    assert!(split_resp.contains("\"missing\":[]"));
+
+    // Real-time phone now-playing push & clear
+    let np_body = serde_json::json!({
+        "deviceId": "android-xiaomi-1",
+        "deviceName": "Xiaomi 14",
+        "packageName": "com.tencent.qqmusic",
+        "appName": "QQ音乐",
+        "title": "晴天",
+        "artist": "周杰伦",
+        "album": "叶惠美",
+        "isPlaying": true,
+        "coverBase64": b64,
+        "startedAtTs": 1700000000
+    })
+    .to_string();
+    let (code_np, _) = http_call(port, "POST", "/api/v1/now-playing", Some(&token), &np_body);
+    assert_eq!(code_np, 200);
+    let np_active = server.current_remote_now_playing(None).unwrap();
+    assert_eq!(np_active.title, "晴天");
+    assert_eq!(np_active.device_id.as_deref(), Some("android-xiaomi-1"));
+    assert!(np_active.cover_data_url.is_some());
+    assert!(server.current_remote_now_playing(Some("other-device")).is_none());
+
+    let np_stop = serde_json::json!({
+        "deviceId": "android-xiaomi-1",
+        "packageName": "com.tencent.qqmusic",
+        "isPlaying": false
+    })
+    .to_string();
+    let (code_np_stop, _) = http_call(port, "POST", "/api/v1/now-playing", Some(&token), &np_stop);
+    assert_eq!(code_np_stop, 200);
+    assert!(server.current_remote_now_playing(None).is_none());
+
+    // Mobile category snapshot fetch & push
+    let (code_cat_get, body_cat_get) =
+        http_call(port, "GET", "/api/v1/sync/categories", Some(&token), "");
+    assert_eq!(code_cat_get, 200);
+    assert!(body_cat_get.contains("\"categories\""));
+    assert!(body_cat_get.contains("android:com.tencent.qqmusic"));
+
+    let cat_push = serde_json::json!({
+        "createCategories": [{ "name": "通勤听歌", "color": "#EC4899" }],
+        "assignments": [{
+            "appKey": "android:com.tencent.qqmusic",
+            "categoryName": "通勤听歌",
+            "categoryColor": "#EC4899"
+        }]
+    })
+    .to_string();
+    let (code_cat_push, body_cat_push) =
+        http_call(port, "POST", "/api/v1/sync/categories/push", Some(&token), &cat_push);
+    assert_eq!(code_cat_push, 200);
+    assert!(body_cat_push.contains("通勤听歌"));
+    let qq_app = db
+        .list_apps(true)
+        .unwrap()
+        .into_iter()
+        .find(|a| a.app_key == "android:com.tencent.qqmusic")
+        .unwrap();
+    assert_eq!(qq_app.category_name, "通勤听歌");
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cross_device_cover_deduplication() {
+    use base64::Engine;
+    use timetrace_lib::media_covers;
+    use timetrace_lib::models::{
+        SyncAppItem, SyncDeviceMeta, SyncMediaPlayItem, SyncPayload,
+    };
+
+    let dir = temp_db_dir("cover_dedup");
+    let db = Database::open(dir.clone()).unwrap();
+    let covers_dir = media_covers::media_covers_dir(&dir);
+
+    // PC saves a PNG cover (>= 2 KiB dummy padded valid PNG header)
+    let mut png_bytes = minimal_valid_png_bytes();
+    png_bytes.resize(3000, 0x01);
+    let png_key = media_covers::save_cover_bytes(&dir, &png_bytes)
+        .unwrap()
+        .unwrap();
+    assert!(png_key.ends_with(".png"));
+
+    let (pc_app, _) = db
+        .upsert_app("qqmusic.exe", "QQMusic.exe", "QQMusic", None, None, 1000)
+        .unwrap();
+    db.insert_media_play(
+        Some(pc_app),
+        "qqmusic.exe",
+        "晴天",
+        "周杰伦",
+        "叶惠美",
+        Some(&png_key),
+        1000,
+        1200,
+    )
+    .unwrap();
+
+    // Android syncs exact same album/song with a different JPG cover
+    let mut jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    jpg_bytes.resize(2500, 0x42);
+    let jpg_key = format!("{}.jpg", media_covers::compute_content_hash_hex(&jpg_bytes));
+    let jpg_b64 = base64::engine::general_purpose::STANDARD.encode(&jpg_bytes);
+
+    let mut covers = std::collections::HashMap::new();
+    covers.insert(jpg_key.clone(), jpg_b64);
+
+    let payload = SyncPayload {
+        protocol_version: 1,
+        device: SyncDeviceMeta {
+            id: "android-dedup-1".to_string(),
+            name: "Xiaomi 14".to_string(),
+            platform: "android".to_string(),
+            model: "23127PN0CC".to_string(),
+        },
+        apps: vec![SyncAppItem {
+            app_key: "android:com.tencent.qqmusic".to_string(),
+            package_name: "com.tencent.qqmusic".to_string(),
+            display_name: "QQ音乐".to_string(),
+            icon_base64: None,
+        }],
+        usage_segments: vec![],
+        media_plays: vec![SyncMediaPlayItem {
+            remote_uid: "m-dedup-1".to_string(),
+            app_key: "android:com.tencent.qqmusic".to_string(),
+            source_app_id: "com.tencent.qqmusic".to_string(),
+            title: "晴天".to_string(),
+            artist: "周杰伦".to_string(),
+            album: "叶惠美".to_string(),
+            cover_hash: Some(jpg_key.clone()),
+            start_ts: 2000,
+            end_ts: 2200,
+            also_record_audio_segment: Some(true),
+        }],
+        covers,
+    };
+
+    db.import_device_sync_payload(&payload).unwrap();
+
+    // Both PC and Android rows must now point to the single canonical cover hash
+    let plays = db.query_media_plays(None, None, None).unwrap();
+    assert_eq!(plays.len(), 2);
+    assert_eq!(plays[0].cover_hash, plays[1].cover_hash);
+    assert!(plays[0].cover_hash.is_some());
+
+    // Only 1 physical cover file should remain on disk
+    let remaining: Vec<_> = fs::read_dir(&covers_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(remaining.len(), 1, "expected 1 cover file, got {:?}", remaining);
+
+    // Device-scoped list_apps_for_device isolation
+    let pc_apps = db.list_apps_for_device(true, Some("local")).unwrap();
+    assert_eq!(pc_apps.len(), 1);
+    assert_eq!(pc_apps[0].app_key, "qqmusic.exe");
+    let phone_apps = db.list_apps_for_device(true, Some("android-dedup-1")).unwrap();
+    assert_eq!(phone_apps.len(), 1);
+    assert_eq!(phone_apps[0].app_key, "android:com.tencent.qqmusic");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_per_platform_isolated_categories_and_home_merge() {
+    use timetrace_lib::models::{
+        SyncAppItem, SyncDeviceMeta, SyncPayload, SyncUsageSegmentItem,
+    };
+
+    let dir = temp_db_dir("platform_cats");
+    let db = Database::open(dir.clone()).unwrap();
+
+    let (pc_app, _) = db
+        .upsert_app("qqmusic.exe", "QQMusic.exe", "QQMusic", None, None, 1000)
+        .unwrap();
+    db.insert_segment(pc_app, 1000, 1600).unwrap();
+
+    let payload = SyncPayload {
+        protocol_version: 1,
+        device: SyncDeviceMeta {
+            id: "android-iso-1".to_string(),
+            name: "Xiaomi 14".to_string(),
+            platform: "android".to_string(),
+            model: "23127PN0CC".to_string(),
+        },
+        apps: vec![SyncAppItem {
+            app_key: "android:com.tencent.qqmusic".to_string(),
+            package_name: "com.tencent.qqmusic".to_string(),
+            display_name: "QQ音乐".to_string(),
+            icon_base64: None,
+        }],
+        usage_segments: vec![SyncUsageSegmentItem {
+            remote_uid: "u-iso-1".to_string(),
+            app_key: "android:com.tencent.qqmusic".to_string(),
+            start_ts: 1000,
+            end_ts: 1300,
+        }],
+        media_plays: vec![],
+        covers: std::collections::HashMap::new(),
+    };
+    db.import_device_sync_payload(&payload).unwrap();
+
+    let pc_music = db
+        .create_category_for_platform("音乐", "#EC4899", "windows")
+        .unwrap();
+    assert_eq!(pc_music.platform, "windows");
+
+    // Android already has seeded starter "音乐"
+    let android_cats = db.list_categories_for_device(Some("android-iso-1")).unwrap();
+    assert!(android_cats.iter().all(|c| c.platform == "android"));
+    let android_music = android_cats
+        .iter()
+        .find(|c| c.name == "音乐")
+        .unwrap()
+        .clone();
+    assert_ne!(pc_music.id, android_music.id);
+
+    let phone_app_id = db.find_app_id_by_key("android:com.tencent.qqmusic").unwrap().unwrap();
+    db.assign_app_category(&[pc_app], pc_music.id).unwrap();
+    db.assign_app_category(&[phone_app_id], android_music.id).unwrap();
+
+    // Sync snapshot returns ONLY android categories
+    let snap = db.get_sync_categories_snapshot().unwrap();
+    let win_only_names: Vec<_> = db
+        .list_categories_for_device(Some("local"))
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.name == "工作/开发")
+        .collect();
+    assert_eq!(win_only_names.len(), 1);
+    assert!(!snap.categories.iter().any(|c| c.name == "工作/开发"));
+
+    // Home stats in "all" mode merge same-named "音乐" across PC + phone (600 + 300 = 900)
+    let all_stats = db.get_home_stats_for_device(0, 5000, None).unwrap();
+    let music_slices: Vec<_> = all_stats
+        .by_category
+        .iter()
+        .filter(|c| c.name == "音乐")
+        .collect();
+    assert_eq!(music_slices.len(), 1);
+    assert_eq!(music_slices[0].duration_seconds, 900);
+
+    // Deleting Android "音乐" must NOT affect Windows "音乐" or PC app
+    db.delete_category(android_music.id).unwrap();
+    let pc_app_after = db
+        .list_apps_for_device(true, Some("local"))
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == pc_app)
+        .unwrap();
+    assert_eq!(pc_app_after.category_id, pc_music.id);
+    assert_eq!(pc_app_after.category_name, "音乐");
+    let phone_app_after = db
+        .list_apps_for_device(true, Some("android-iso-1"))
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == phone_app_id)
+        .unwrap();
+    assert_eq!(phone_app_after.category_name, "未分类");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_lan_sync_auto_start_setting_and_udp_discovery() {
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use timetrace_lib::sync_server::{
+        spawn_discovery_responder, DISCOVERY_PROBE_MAGIC, DISCOVERY_REPLY_MAGIC,
+    };
+
+    let dir = temp_db_dir("udp_discovery");
+    let db = Database::open(dir.clone()).unwrap();
+
+    assert!(!db.get_lan_sync_auto_start().unwrap());
+    db.set_lan_sync_auto_start(true).unwrap();
+    assert!(db.get_lan_sync_auto_start().unwrap());
+    db.set_lan_sync_auto_start(false).unwrap();
+    assert!(!db.get_lan_sync_auto_start().unwrap());
+
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_port = sock.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = spawn_discovery_responder(sock, 47832, Arc::clone(&stop)).unwrap();
+
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client
+        .send_to(DISCOVERY_PROBE_MAGIC.as_bytes(), ("127.0.0.1", udp_port))
+        .unwrap();
+
+    let mut buf = [0u8; 1024];
+    let (n, _) = client.recv_from(&mut buf).unwrap();
+    let reply = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(reply.contains(DISCOVERY_REPLY_MAGIC));
+    assert!(reply.contains("\"protocolVersion\":1"));
+    assert!(reply.contains("\"port\":47832"));
+    assert!(!reply.contains("token"));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_device_scoped_delete_and_reassign_range_and_csv_device_column() {
+    let dir = temp_db_dir("device_scoped_ops");
+    let db = Database::open(dir.clone()).unwrap();
+
+    let (pc_app1, _) = db
+        .upsert_app("code.exe", "code.exe", "VS Code", None, None, 1000)
+        .unwrap();
+    let (pc_app2, _) = db
+        .upsert_app("chrome.exe", "chrome.exe", "Chrome", None, None, 1000)
+        .unwrap();
+    db.insert_segment(pc_app1, 1000, 2000).unwrap();
+
+    let payload = sample_xiaomi_sync_payload("", "");
+    db.import_device_sync_payload(&payload).unwrap();
+
+    // Reassign only local PC segments in [1000, 2000]
+    let reassign_res = db
+        .reassign_range_for_device(1000, 2000, pc_app2, None, Some("local"))
+        .unwrap();
+    assert_eq!(reassign_res.affected_segments, 1);
+
+    let phone_segs_after_reassign = db
+        .get_timeline_segments_for_device(0, 5000, Some("android-xiaomi-1"))
+        .unwrap();
+    assert_eq!(phone_segs_after_reassign.len(), 2);
+    assert_eq!(phone_segs_after_reassign[0].app_key, "android:com.tencent.qqmusic");
+
+    // Delete only local PC segments in [1000, 2000]
+    let del_res = db
+        .execute_delete_range_for_device(1000, 2000, None, Some("local"))
+        .unwrap();
+    assert_eq!(del_res.deleted_segments, 1);
+
+    let pc_after_del = db
+        .get_timeline_segments_for_device(0, 5000, Some("local"))
+        .unwrap();
+    assert!(pc_after_del.is_empty());
+
+    let phone_after_del = db
+        .get_timeline_segments_for_device(0, 5000, Some("android-xiaomi-1"))
+        .unwrap();
+    assert_eq!(phone_after_del.len(), 2);
+
+    // Export CSV and verify 设备 column contains Xiaomi 14
+    let csv_path = dir.join("export.csv");
+    let count = db.export_csv(&csv_path, None, None).unwrap();
+    assert_eq!(count, 2);
+    let csv_text = fs::read_to_string(&csv_path).unwrap();
+    assert!(csv_text.contains("设备"));
+    assert!(csv_text.contains("Xiaomi 14"));
 
     let _ = fs::remove_dir_all(&dir);
 }

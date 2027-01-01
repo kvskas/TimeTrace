@@ -570,7 +570,7 @@ pub fn list_builtin_templates(data_dir: &Path) -> Vec<BuiltinPluginTemplate> {
         BuiltinPluginTemplate {
             id: "music-stats".to_string(),
             name: "音乐时间统计".to_string(),
-            version: "1.0.0".to_string(),
+            version: "1.2.0".to_string(),
             description: "按需记录后台音频时长与音乐池曲目封面，支持专辑封面墙、伴随前台活动联动分析、24小时分布与每日趋势".to_string(),
             icon: "music".to_string(),
             installed: music_installed,
@@ -627,4 +627,48 @@ pub fn install_builtin_template(
         dir_path: target_dir.to_string_lossy().to_string(),
         load_error: None,
     })
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = raw.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let patch = parts
+        .next()
+        .unwrap_or("0")
+        .split(['-', '+'])
+        .next()?
+        .parse::<u32>()
+        .ok()?;
+    Some((major, minor, patch))
+}
+
+/// Automatically upgrade already-installed built-in plugins whose on-disk manifest version
+/// is older than (or missing/unparseable compared to) the bundled template version.
+/// Never touches `plugin_data/<id>.json` user settings.
+pub fn sync_outdated_builtin_plugins(data_dir: &Path) -> Vec<String> {
+    let bundled: [(&str, &str); 2] = [("game-stats", "1.0.0"), ("music-stats", "1.2.0")];
+    let mut upgraded = Vec::new();
+
+    for (template_id, bundled_ver_str) in bundled {
+        let target_dir = plugins_dir(data_dir).join(template_id);
+        if !target_dir.is_dir() {
+            continue;
+        }
+        let Some(bundled_ver) = parse_semver_tuple(bundled_ver_str) else {
+            continue;
+        };
+        let installed_ver = parse_and_validate_manifest(&target_dir, template_id)
+            .ok()
+            .and_then(|m| parse_semver_tuple(&m.version));
+        let needs_upgrade = match installed_ver {
+            Some(v) => v < bundled_ver,
+            None => true,
+        };
+        if needs_upgrade && install_builtin_template(data_dir, template_id, true).is_ok() {
+            upgraded.push(template_id.to_string());
+        }
+    }
+
+    upgraded
 }

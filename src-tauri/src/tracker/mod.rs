@@ -1054,6 +1054,8 @@ fn update_background_media(
             cover_hash: track.cover_hash.clone(),
             cover_data_url,
             started_at_ts: Some(track.start_ts),
+            device_id: Some("local".to_string()),
+            device_name: Some("本机电脑".to_string()),
         }
     })
 }

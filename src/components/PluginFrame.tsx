@@ -23,6 +23,7 @@ interface BridgeRequestMessage {
 const RPC_PERMISSION_MAP: Record<string, string | null> = {
   getPluginMeta: null,
   getTheme: null,
+  getDevices: null,
   getCategories: "categories:read",
   getApps: "apps:read",
   getStats: "stats:read",
@@ -90,6 +91,8 @@ function buildBridgeScript(params: {
   let nextId = 1;
   const pending = new Map();
   const themeListeners = new Set();
+  const dataListeners = new Set();
+  const nowPlayingListeners = new Set();
 
   function applyRootTheme(t) {
     currentTheme = t === "dark" ? "dark" : "light";
@@ -110,11 +113,21 @@ function buildBridgeScript(params: {
       } else {
         entry.reject(new Error(msg.error || "Plugin RPC failed"));
       }
-    } else if (msg.type === "event" && msg.name === "theme-change") {
-      applyRootTheme(msg.payload);
-      themeListeners.forEach(function(cb) {
-        try { cb(currentTheme); } catch (_) {}
-      });
+    } else if (msg.type === "event") {
+      if (msg.name === "theme-change") {
+        applyRootTheme(msg.payload);
+        themeListeners.forEach(function(cb) {
+          try { cb(currentTheme); } catch (_) {}
+        });
+      } else if (msg.name === "data-updated") {
+        dataListeners.forEach(function(cb) {
+          try { cb(msg.payload); } catch (_) {}
+        });
+      } else if (msg.name === "now-playing-updated") {
+        nowPlayingListeners.forEach(function(cb) {
+          try { cb(msg.payload); } catch (_) {}
+        });
+      }
     }
   });
 
@@ -136,9 +149,18 @@ function buildBridgeScript(params: {
   window.TimeTrace = {
     getPluginMeta: function() { return Promise.resolve(META); },
     getTheme: function() { return Promise.resolve(currentTheme); },
+    getDevices: function() { return call("getDevices"); },
     onThemeChange: function(cb) {
       if (typeof cb === "function") themeListeners.add(cb);
       return function() { themeListeners.delete(cb); };
+    },
+    onDataUpdated: function(cb) {
+      if (typeof cb === "function") dataListeners.add(cb);
+      return function() { dataListeners.delete(cb); };
+    },
+    onNowPlayingUpdated: function(cb) {
+      if (typeof cb === "function") nowPlayingListeners.add(cb);
+      return function() { nowPlayingListeners.delete(cb); };
     },
     getCategories: function() { return call("getCategories"); },
     getApps: function(includeIgnored) {
@@ -153,8 +175,8 @@ function buildBridgeScript(params: {
     queryAudioSegments: function(params) {
       return call("queryAudioSegments", params || {});
     },
-    getNowPlaying: function() {
-      return call("getNowPlaying");
+    getNowPlaying: function(params) {
+      return call("getNowPlaying", params || {});
     },
     queryMediaPlays: function(params) {
       return call("queryMediaPlays", params || {});
@@ -278,6 +300,39 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
     );
   }, [isDark, token, bundle]);
 
+  // Forward device sync & live now-playing events into sandboxed plugin iframe
+  useEffect(() => {
+    if (!bundle) return;
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+    void api.onDeviceSyncCompleted((payload) => {
+      const win = iframeRef.current?.contentWindow;
+      if (!win || !active) return;
+      win.postMessage(
+        { __timetrace: true, type: "event", token, name: "data-updated", payload },
+        "*"
+      );
+    }).then((u) => {
+      if (active) unlisteners.push(u);
+      else u();
+    });
+    void api.onNowPlayingUpdated((payload) => {
+      const win = iframeRef.current?.contentWindow;
+      if (!win || !active) return;
+      win.postMessage(
+        { __timetrace: true, type: "event", token, name: "now-playing-updated", payload },
+        "*"
+      );
+    }).then((u) => {
+      if (active) unlisteners.push(u);
+      else u();
+    });
+    return () => {
+      active = false;
+      unlisteners.forEach((u) => u());
+    };
+  }, [bundle, token]);
+
   // Handle RPC calls from plugin iframe
   useEffect(() => {
     if (!bundle) return;
@@ -340,6 +395,9 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
           case "getTheme":
             reply(true, isDarkRef.current ? "dark" : "light");
             break;
+          case "getDevices":
+            reply(true, await api.listDevices());
+            break;
           case "getCategories":
             reply(true, await api.listCategories());
             break;
@@ -353,7 +411,8 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
               reply(false, "getStats 参数 startTs / endTs 必须为数字");
               return;
             }
-            reply(true, await api.getHomeStats(Math.floor(startTs), Math.floor(endTs)));
+            const deviceId = typeof p.deviceId === "string" ? p.deviceId : null;
+            reply(true, await api.getHomeStats(Math.floor(startTs), Math.floor(endTs), deviceId));
             break;
           }
           case "querySegments": {
@@ -371,7 +430,8 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
                   .filter((n) => Number.isFinite(n))
                   .map((n) => Math.floor(n))
               : null;
-            reply(true, await api.queryPluginSegments({ startTs, endTs, appIds }));
+            const deviceId = typeof p.deviceId === "string" ? p.deviceId : null;
+            reply(true, await api.queryPluginSegments({ startTs, endTs, appIds, deviceId }));
             break;
           }
           case "queryAudioSegments": {
@@ -389,12 +449,15 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
                   .filter((n) => Number.isFinite(n))
                   .map((n) => Math.floor(n))
               : null;
-            reply(true, await api.queryPluginAudioSegments({ startTs, endTs, appIds }));
+            const deviceId = typeof p.deviceId === "string" ? p.deviceId : null;
+            reply(true, await api.queryPluginAudioSegments({ startTs, endTs, appIds, deviceId }));
             break;
           }
-          case "getNowPlaying":
-            reply(true, await api.getPluginNowPlaying());
+          case "getNowPlaying": {
+            const deviceId = typeof p.deviceId === "string" ? p.deviceId : null;
+            reply(true, await api.getPluginNowPlaying(deviceId));
             break;
+          }
           case "queryMediaPlays": {
             const startTs =
               typeof p.startTs === "number" && Number.isFinite(p.startTs)
@@ -410,7 +473,8 @@ export function PluginFrame({ plugin, isDark, onBackToPlugins, onNotify }: Plugi
                   .filter((n) => Number.isFinite(n))
                   .map((n) => Math.floor(n))
               : null;
-            reply(true, await api.queryPluginMediaPlays({ startTs, endTs, appIds }));
+            const deviceId = typeof p.deviceId === "string" ? p.deviceId : null;
+            reply(true, await api.queryPluginMediaPlays({ startTs, endTs, appIds, deviceId }));
             break;
           }
           case "getMediaCovers": {

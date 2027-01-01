@@ -3,13 +3,14 @@ use crate::db::Database;
 use crate::media_covers;
 use crate::models::{
     AppInfo, AppSettings, BackupFileInfo, BackupSettings, BuiltinPluginTemplate, Category,
-    ConflictMode, DeleteRangePreview, ExeInspectResult, HomeStats, ManualSegmentPreview,
-    ManualSegmentResult, MediaCleanupPreview, MediaCleanupResult, MediaRetentionSettings,
-    MigrateMode, NowPlayingInfo, PatinaImportPreview, PatinaImportResult, PluginAudioSegment,
-    PluginBundle, PluginInfo, PluginMediaPlay, PluginSegment, ReassignResult, RestoreBackupResult,
-    TargetDirCheck, TimelineSegment, TrackingStatus,
+    ConflictMode, DeleteRangePreview, DeviceInfo, ExeInspectResult, HomeStats, LanSyncStatus,
+    ManualSegmentPreview, ManualSegmentResult, MediaCleanupPreview, MediaCleanupResult,
+    MediaRetentionSettings, MigrateMode, NowPlayingInfo, PatinaImportPreview, PatinaImportResult,
+    PluginAudioSegment, PluginBundle, PluginInfo, PluginMediaPlay, PluginSegment, ReassignResult,
+    RestoreBackupResult, SyncImportResult, TargetDirCheck, TimelineSegment, TrackingStatus,
 };
 use crate::plugins;
+use crate::sync_server::LanSyncController;
 use crate::tracker::{win32_app, TrackerController};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -18,11 +19,12 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::MenuItem;
-use tauri::{AppHandle, State, Wry};
+use tauri::{AppHandle, Emitter, State, Wry};
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub tracker: Arc<TrackerController>,
+    pub sync_server: Arc<LanSyncController>,
     pub tray_pause_item: Mutex<Option<MenuItem<Wry>>>,
     pub allow_exit: Arc<AtomicBool>,
 }
@@ -43,9 +45,12 @@ pub fn get_home_stats(
     state: State<'_, AppState>,
     start_ts: i64,
     end_ts: i64,
+    device_id: Option<String>,
 ) -> Result<HomeStats, String> {
     state.tracker.flush_now();
-    state.db.get_home_stats(start_ts, end_ts)
+    state
+        .db
+        .get_home_stats_for_device(start_ts, end_ts, device_id.as_deref())
 }
 
 #[tauri::command]
@@ -53,16 +58,22 @@ pub fn get_timeline_segments(
     state: State<'_, AppState>,
     day_start_ts: i64,
     day_end_ts: i64,
+    device_id: Option<String>,
 ) -> Result<Vec<TimelineSegment>, String> {
     state.tracker.flush_now();
-    state.db.get_timeline_segments(day_start_ts, day_end_ts)
+    state
+        .db
+        .get_timeline_segments_for_device(day_start_ts, day_end_ts, device_id.as_deref())
 }
 
 // ==================== Categories ====================
 
 #[tauri::command]
-pub fn list_categories(state: State<'_, AppState>) -> Result<Vec<Category>, String> {
-    state.db.list_categories()
+pub fn list_categories(
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> Result<Vec<Category>, String> {
+    state.db.list_categories_for_device(device_id.as_deref())
 }
 
 #[tauri::command]
@@ -70,8 +81,13 @@ pub fn create_category(
     state: State<'_, AppState>,
     name: String,
     color: String,
+    platform: Option<String>,
 ) -> Result<Category, String> {
-    state.db.create_category(&name, &color)
+    state.db.create_category_for_platform(
+        &name,
+        &color,
+        platform.as_deref().unwrap_or("windows"),
+    )
 }
 
 #[tauri::command]
@@ -95,8 +111,11 @@ pub fn delete_category(state: State<'_, AppState>, id: i64) -> Result<(), String
 pub fn list_apps(
     state: State<'_, AppState>,
     include_ignored: Option<bool>,
+    device_id: Option<String>,
 ) -> Result<Vec<AppInfo>, String> {
-    state.db.list_apps(include_ignored.unwrap_or(true))
+    state
+        .db
+        .list_apps_for_device(include_ignored.unwrap_or(true), device_id.as_deref())
 }
 
 #[tauri::command]
@@ -223,11 +242,15 @@ pub fn preview_delete_range(
     start_ts: i64,
     end_ts: i64,
     app_ids: Option<Vec<i64>>,
+    device_id: Option<String>,
 ) -> Result<DeleteRangePreview, String> {
     state.tracker.flush_now();
-    state
-        .db
-        .preview_delete_range(start_ts, end_ts, app_ids.as_deref())
+    state.db.preview_delete_range_for_device(
+        start_ts,
+        end_ts,
+        app_ids.as_deref(),
+        device_id.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -236,11 +259,15 @@ pub fn execute_delete_range(
     start_ts: i64,
     end_ts: i64,
     app_ids: Option<Vec<i64>>,
+    device_id: Option<String>,
 ) -> Result<DeleteRangePreview, String> {
     state.tracker.flush_and_detach_active();
-    let res = state
-        .db
-        .execute_delete_range(start_ts, end_ts, app_ids.as_deref())?;
+    let res = state.db.execute_delete_range_for_device(
+        start_ts,
+        end_ts,
+        app_ids.as_deref(),
+        device_id.as_deref(),
+    )?;
     let _ = state.db.checkpoint();
     Ok(res)
 }
@@ -266,13 +293,15 @@ pub fn reassign_range(
     end_ts: i64,
     target_app_id: i64,
     source_app_ids: Option<Vec<i64>>,
+    device_id: Option<String>,
 ) -> Result<ReassignResult, String> {
     state.tracker.flush_and_detach_active();
-    let res = state.db.reassign_range(
+    let res = state.db.reassign_range_for_device(
         start_ts,
         end_ts,
         target_app_id,
         source_app_ids.as_deref(),
+        device_id.as_deref(),
     )?;
     let _ = state.db.checkpoint();
     Ok(res)
@@ -632,11 +661,15 @@ pub fn query_plugin_segments(
     start_ts: Option<i64>,
     end_ts: Option<i64>,
     app_ids: Option<Vec<i64>>,
+    device_id: Option<String>,
 ) -> Result<Vec<PluginSegment>, String> {
     state.tracker.flush_now();
-    state
-        .db
-        .query_segments_lightweight(start_ts, end_ts, app_ids.as_deref())
+    state.db.query_segments_for_device(
+        start_ts,
+        end_ts,
+        app_ids.as_deref(),
+        device_id.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -645,16 +678,37 @@ pub fn query_plugin_audio_segments(
     start_ts: Option<i64>,
     end_ts: Option<i64>,
     app_ids: Option<Vec<i64>>,
+    device_id: Option<String>,
 ) -> Result<Vec<PluginAudioSegment>, String> {
     state.tracker.flush_now();
-    state
-        .db
-        .query_audio_segments_lightweight(start_ts, end_ts, app_ids.as_deref())
+    state.db.query_audio_segments_for_device(
+        start_ts,
+        end_ts,
+        app_ids.as_deref(),
+        device_id.as_deref(),
+    )
 }
 
 #[tauri::command]
-pub fn get_plugin_now_playing(state: State<'_, AppState>) -> Result<Option<NowPlayingInfo>, String> {
-    Ok(state.tracker.now_playing())
+pub fn get_plugin_now_playing(
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> Result<Option<NowPlayingInfo>, String> {
+    let filter = device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    match filter {
+        None => {
+            if let Some(local) = state.tracker.now_playing() {
+                Ok(Some(local))
+            } else {
+                Ok(state.sync_server.current_remote_now_playing(None))
+            }
+        }
+        Some("local") => Ok(state.tracker.now_playing()),
+        Some(remote_id) => Ok(state.sync_server.current_remote_now_playing(Some(remote_id))),
+    }
 }
 
 #[tauri::command]
@@ -663,11 +717,15 @@ pub fn query_plugin_media_plays(
     start_ts: Option<i64>,
     end_ts: Option<i64>,
     app_ids: Option<Vec<i64>>,
+    device_id: Option<String>,
 ) -> Result<Vec<PluginMediaPlay>, String> {
     state.tracker.flush_now();
-    state
-        .db
-        .query_media_plays(start_ts, end_ts, app_ids.as_deref())
+    state.db.query_media_plays_for_device(
+        start_ts,
+        end_ts,
+        app_ids.as_deref(),
+        device_id.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -773,11 +831,86 @@ pub fn open_plugins_dir(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+// ==================== Multi-Device & Sync ====================
+
+#[tauri::command]
+pub fn list_devices(state: State<'_, AppState>) -> Result<Vec<DeviceInfo>, String> {
+    state.tracker.flush_now();
+    state.db.list_devices()
+}
+
+#[tauri::command]
+pub fn rename_device(
+    state: State<'_, AppState>,
+    device_id: String,
+    name: String,
+) -> Result<(), String> {
+    state.db.rename_device(&device_id, &name)
+}
+
+#[tauri::command]
+pub fn delete_device_data(state: State<'_, AppState>, device_id: String) -> Result<(), String> {
+    state.tracker.flush_now();
+    state.db.delete_device_data(&device_id)
+}
+
+#[tauri::command]
+pub fn get_lan_sync_status(state: State<'_, AppState>) -> Result<LanSyncStatus, String> {
+    state.sync_server.status()
+}
+
+#[tauri::command]
+pub fn start_lan_sync_server(
+    state: State<'_, AppState>,
+    port: Option<u16>,
+    selected_ip: Option<String>,
+) -> Result<LanSyncStatus, String> {
+    state.sync_server.start(port, selected_ip)
+}
+
+#[tauri::command]
+pub fn stop_lan_sync_server(state: State<'_, AppState>) -> Result<LanSyncStatus, String> {
+    state.sync_server.stop();
+    state.sync_server.status()
+}
+
+#[tauri::command]
+pub fn set_lan_sync_auto_start(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<LanSyncStatus, String> {
+    state.db.set_lan_sync_auto_start(enabled)?;
+    if enabled {
+        let _ = state.sync_server.start(None, None)?;
+    }
+    state.sync_server.status()
+}
+
+#[tauri::command]
+pub fn reset_sync_token(state: State<'_, AppState>) -> Result<LanSyncStatus, String> {
+    state.db.reset_sync_token()?;
+    state.sync_server.status()
+}
+
+#[tauri::command]
+pub fn import_offline_sync_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<SyncImportResult, String> {
+    let path = PathBuf::from(&file_path);
+    let result = state.db.import_offline_sync_file(&path)?;
+    state.sync_server.record_sync_result(&result);
+    let _ = app.emit("device-sync-completed", &result);
+    Ok(result)
+}
+
 // ==================== App Lifecycle ====================
 
 #[tauri::command]
 pub fn quit_app(app: AppHandle, state: State<'_, AppState>) {
     state.allow_exit.store(true, Ordering::SeqCst);
+    state.sync_server.shutdown();
     state.tracker.shutdown();
     app.exit(0);
 }

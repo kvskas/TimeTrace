@@ -169,7 +169,7 @@ pub fn execute_patina_import(
     let mut category_map = load_existing_categories_lower(&tx)?;
     let mut next_sort_order: i64 = tx
         .query_row(
-            "SELECT COALESCE(MAX(sort_order), 0) FROM categories WHERE is_system = 0",
+            "SELECT COALESCE(MAX(sort_order), 0) FROM categories WHERE platform = 'windows' AND is_system = 0",
             [],
             |row| row.get(0),
         )
@@ -195,8 +195,8 @@ pub fn execute_patina_import(
         for (cat_name, cat_color) in needed_cats {
             next_sort_order += 1;
             tx.execute(
-                "INSERT INTO categories (name, color, is_system, sort_order, created_at)
-                 VALUES (?1, ?2, 0, ?3, ?4)",
+                "INSERT INTO categories (name, color, is_system, sort_order, created_at, platform)
+                 VALUES (?1, ?2, 0, ?3, ?4, 'windows')",
                 params![cat_name, cat_color, next_sort_order, now],
             )
             .map_err(|e| format!("创建分类 {} 失败: {}", cat_name, e))?;
@@ -553,7 +553,7 @@ fn load_existing_app_keys(conn: &Connection) -> Result<HashMap<String, i64>, Str
 
 fn load_existing_categories_lower(conn: &Connection) -> Result<HashMap<String, i64>, String> {
     let mut stmt = conn
-        .prepare("SELECT name, id FROM categories")
+        .prepare("SELECT name, id FROM categories WHERE platform = 'windows'")
         .map_err(|e| format!("读取现有分类失败: {}", e))?;
     let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
     let mut map = HashMap::new();

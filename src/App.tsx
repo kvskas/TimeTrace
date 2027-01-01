@@ -133,10 +133,24 @@ export function App() {
       }
     });
 
+    let unlistenSync: (() => void) | null = null;
+    void api.onDeviceSyncCompleted((res) => {
+      notify(
+        `已同步「${res.deviceName}」：应用记录 +${res.insertedUsageSegments} 条，听歌 +${res.insertedMediaPlays} 首`
+      );
+    }).then((fn) => {
+      if (active) {
+        unlistenSync = fn;
+      } else {
+        fn();
+      }
+    });
+
     return () => {
       active = false;
       clearInterval(timer);
       if (unlisten) unlisten();
+      if (unlistenSync) unlistenSync();
     };
   }, [notify, refreshStatus]);
 

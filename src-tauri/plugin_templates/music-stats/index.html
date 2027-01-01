@@ -18,6 +18,7 @@
         <p class="page-subtitle" id="pool-summary">正在读取本地音频与曲目数据…</p>
       </div>
       <div class="controls-row">
+        <div class="segmented hidden" id="device-filter-toggle" role="tablist" aria-label="设备筛选"></div>
         <div class="segmented" id="view-mode-toggle" role="tablist" aria-label="统计视角">
           <button type="button" data-view="music" class="seg-btn active">音乐播放器</button>
           <button type="button" data-view="all" class="seg-btn">全部发声应用</button>
@@ -119,7 +120,13 @@
             <h2 class="card-title">听歌伴随前台活动</h2>
             <p class="card-hint">音频并集区间与同期前台记录的交集统计，未覆盖时间计入「息屏 / 桌面纯听」</p>
           </div>
-          <span class="chronotype-badge" id="activity-badge">暂无伴随数据</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div class="segmented hidden" id="activity-mode-toggle" role="tablist" aria-label="伴随活动配对方式">
+              <button type="button" data-mode="cross" class="seg-btn active">跨设备</button>
+              <button type="button" data-mode="same" class="seg-btn">同设备</button>
+            </div>
+            <span class="chronotype-badge" id="activity-badge">暂无伴随数据</span>
+          </div>
         </div>
         <div class="activity-grid">
           <div class="activity-col">

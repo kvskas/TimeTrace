@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { AppIcon } from "../components/AppIcon";
-import type { AppInfo, Category } from "../types";
+import type { AppInfo, Category, DeviceInfo } from "../types";
 import { formatDuration } from "../utils/time";
 
 interface CategoriesPageProps {
@@ -39,6 +39,8 @@ const PRESET_COLORS = [
 export function CategoriesPage({ onNotify }: CategoriesPageProps) {
   const [categories, setCategories] = useState<Category[]>([]);
   const [apps, setApps] = useState<AppInfo[]>([]);
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("all");
   const [loading, setLoading] = useState(false);
 
   // Filter: "all" | categoryId
@@ -55,6 +57,7 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
   const [editingCat, setEditingCat] = useState<Category | null>(null);
   const [catName, setCatName] = useState("");
   const [catColor, setCatColor] = useState(PRESET_COLORS[0]);
+  const [catPlatform, setCatPlatform] = useState<"windows" | "android">("windows");
   const [submittingCat, setSubmittingCat] = useState(false);
 
   // Inline alias editing
@@ -64,12 +67,17 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [catList, appList] = await Promise.all([
-        api.listCategories(),
-        api.listApps(true),
+      const [catList, appList, devList] = await Promise.all([
+        api.listCategories(selectedDeviceId),
+        api.listApps(true, selectedDeviceId),
+        api.listDevices(),
       ]);
       setCategories(catList);
       setApps(appList);
+      setDevices(devList);
+      if (selectedDeviceId !== "all" && !devList.some((d) => d.id === selectedDeviceId)) {
+        setSelectedDeviceId("all");
+      }
       if (catList.length > 0 && !catList.some((c) => c.id === batchTargetCatId)) {
         setBatchTargetCatId(catList[0].id);
       }
@@ -78,16 +86,45 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
     } finally {
       setLoading(false);
     }
-  }, [batchTargetCatId, onNotify]);
+  }, [batchTargetCatId, onNotify, selectedDeviceId]);
 
   useEffect(() => {
     void loadData();
+  }, [loadData]);
+
+  useEffect(() => {
+    setSelectedAppIds(new Set());
+    setSelectedCatFilter("all");
+  }, [selectedDeviceId]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void api.onDeviceSyncCompleted(() => {
+      void loadData();
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
   }, [loadData]);
 
   const uncategorizedCat = useMemo(
     () => categories.find((c) => c.isSystem) ?? categories[0] ?? null,
     [categories],
   );
+
+  const categoryAppCounts = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const a of apps) {
+      if (!showIgnored && a.isIgnored) continue;
+      counts.set(a.categoryId, (counts.get(a.categoryId) ?? 0) + 1);
+    }
+    return counts;
+  }, [apps, showIgnored]);
 
   const visibleApps = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -133,6 +170,9 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
     setEditingCat(null);
     setCatName("");
     setCatColor(PRESET_COLORS[categories.length % PRESET_COLORS.length]);
+    setCatPlatform(
+      selectedDeviceId !== "all" && selectedDeviceId !== "local" ? "android" : "windows",
+    );
     setCatFormOpen(true);
   };
 
@@ -140,6 +180,7 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
     setEditingCat(cat);
     setCatName(cat.name);
     setCatColor(cat.color);
+    setCatPlatform(cat.platform === "android" ? "android" : "windows");
     setCatFormOpen(true);
   };
 
@@ -155,8 +196,8 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
         await api.updateCategory(editingCat.id, trimmed, catColor);
         onNotify(`已更新分类「${trimmed}」`);
       } else {
-        await api.createCategory(trimmed, catColor);
-        onNotify(`已创建分类「${trimmed}」`);
+        await api.createCategory(trimmed, catColor, catPlatform);
+        onNotify(`已创建${catPlatform === "android" ? "手机" : "电脑"}分类「${trimmed}」`);
       }
       setCatFormOpen(false);
       await loadData();
@@ -169,8 +210,9 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
 
   const handleDeleteCategory = async (cat: Category) => {
     if (cat.isSystem) return;
+    const isAndroid = cat.platform === "android";
     const confirmed = window.confirm(
-      `确定删除分类「${cat.name}」吗？该分类下的 ${cat.appCount} 个应用将自动移回「未分类」。`,
+      `确定删除${isAndroid ? "手机" : "电脑"}分类「${cat.name}」吗？该分类下的 ${cat.appCount} 个${isAndroid ? "手机" : "电脑"}应用将自动移回「未分类」，不会影响${isAndroid ? "电脑" : "手机"}分类。`,
     );
     if (!confirmed) return;
     try {
@@ -178,7 +220,7 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
       if (selectedCatFilter === cat.id) {
         setSelectedCatFilter("all");
       }
-      onNotify(`已删除分类「${cat.name}」`);
+      onNotify(`已删除${isAndroid ? "手机" : "电脑"}分类「${cat.name}」`);
       await loadData();
     } catch (err) {
       onNotify(`删除分类失败: ${String(err)}`, "error");
@@ -242,6 +284,28 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
     () => selectedApps.filter((a) => a.isIgnored).map((a) => a.id),
     [selectedApps],
   );
+  const selectedPlatforms = useMemo(() => {
+    const s = new Set<string>();
+    for (const a of selectedApps) s.add(a.platform || "windows");
+    return s;
+  }, [selectedApps]);
+  const batchSinglePlatform =
+    selectedPlatforms.size === 1 ? Array.from(selectedPlatforms)[0] : null;
+  const batchPlatformCategories = useMemo(
+    () =>
+      batchSinglePlatform
+        ? categories.filter((c) => (c.platform || "windows") === batchSinglePlatform)
+        : [],
+    [batchSinglePlatform, categories],
+  );
+  useEffect(() => {
+    if (
+      batchPlatformCategories.length > 0 &&
+      !batchPlatformCategories.some((c) => c.id === batchTargetCatId)
+    ) {
+      setBatchTargetCatId(batchPlatformCategories[0].id);
+    }
+  }, [batchPlatformCategories, batchTargetCatId]);
 
   const handleToggleIgnore = async (app: AppInfo) => {
     const nextIgnored = !app.isIgnored;
@@ -294,7 +358,36 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
             每个应用属于且仅属于一个分类；修改归类实时追溯生效，历史统计同步更新。
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {devices.length > 1 && (
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => setSelectedDeviceId("all")}
+                className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+                  selectedDeviceId === "all"
+                    ? "bg-white text-indigo-600 shadow-xs dark:bg-slate-900 dark:text-indigo-400"
+                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                }`}
+              >
+                全部设备
+              </button>
+              {devices.map((dev) => (
+                <button
+                  key={dev.id}
+                  type="button"
+                  onClick={() => setSelectedDeviceId(dev.id)}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+                    selectedDeviceId === dev.id
+                      ? "bg-white text-indigo-600 shadow-xs dark:bg-slate-900 dark:text-indigo-400"
+                      : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                  }`}
+                >
+                  {dev.name}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             type="button"
             onClick={() => void loadData()}
@@ -370,7 +463,18 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
                       style={{ backgroundColor: cat.color }}
                     />
                     <span className="truncate">{cat.name}</span>
-                    {isUncat && cat.appCount > 0 && (
+                    {selectedDeviceId === "all" && devices.length > 1 && (
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          cat.platform === "android"
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                            : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                        }`}
+                      >
+                        {cat.platform === "android" ? "手机" : "电脑"}
+                      </span>
+                    )}
+                    {isUncat && (categoryAppCounts.get(cat.id) ?? 0) > 0 && (
                       <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">
                         待整理
                       </span>
@@ -379,7 +483,7 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
 
                   <div className="ml-2 flex items-center gap-1">
                     <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-                      {cat.appCount}
+                      {categoryAppCounts.get(cat.id) ?? 0}
                     </span>
                     <button
                       type="button"
@@ -439,24 +543,32 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
                 已选择 {selectedAppIds.size} 个应用
               </span>
               <div className="flex flex-wrap items-center gap-2">
-                <select
-                  value={batchTargetCatId}
-                  onChange={(e) => setBatchTargetCatId(Number(e.target.value))}
-                  className="rounded-md border border-indigo-200 bg-white px-2 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                >
-                  {categories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => void handleBatchAssign()}
-                  className="rounded-md bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700"
-                >
-                  批量归类
-                </button>
+                {batchSinglePlatform ? (
+                  <>
+                    <select
+                      value={batchTargetCatId}
+                      onChange={(e) => setBatchTargetCatId(Number(e.target.value))}
+                      className="rounded-md border border-indigo-200 bg-white px-2 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                    >
+                      {batchPlatformCategories.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => void handleBatchAssign()}
+                      className="rounded-md bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700"
+                    >
+                      批量归类
+                    </button>
+                  </>
+                ) : (
+                  <span className="text-[11px] text-amber-700 dark:text-amber-300">
+                    已跨设备选择，请先切换单个设备标签后再批量归类
+                  </span>
+                )}
                 {selectedActiveIds.length > 0 && (
                   <button
                     type="button"
@@ -568,6 +680,11 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
                           <span className="truncate text-sm font-medium text-slate-800 dark:text-slate-100">
                             {app.effectiveName}
                           </span>
+                          {app.platform === "android" && (
+                            <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                              Android
+                            </span>
+                          )}
                           <button
                             type="button"
                             onClick={() => startEditAlias(app)}
@@ -599,11 +716,13 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
                         onChange={(e) => void handleAssignSingle(app.id, Number(e.target.value))}
                         className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                       >
-                        {categories.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name}
-                          </option>
-                        ))}
+                        {categories
+                          .filter((c) => (c.platform || "windows") === (app.platform || "windows"))
+                          .map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                            </option>
+                          ))}
                       </select>
                     </div>
 
@@ -674,6 +793,38 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
                   </p>
                 )}
               </div>
+
+              {!editingCat && selectedDeviceId === "all" && (
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    所属设备平台
+                  </label>
+                  <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setCatPlatform("windows")}
+                      className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                        catPlatform === "windows"
+                          ? "bg-white text-indigo-600 shadow-xs dark:bg-slate-900 dark:text-indigo-400"
+                          : "text-slate-600 hover:text-slate-900 dark:text-slate-400"
+                      }`}
+                    >
+                      电脑 (Windows)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCatPlatform("android")}
+                      className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                        catPlatform === "android"
+                          ? "bg-white text-emerald-600 shadow-xs dark:bg-slate-900 dark:text-emerald-400"
+                          : "text-slate-600 hover:text-slate-900 dark:text-slate-400"
+                      }`}
+                    >
+                      手机 (Android)
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-400">

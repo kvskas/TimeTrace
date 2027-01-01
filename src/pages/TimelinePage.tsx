@@ -17,7 +17,7 @@ import {
 import { api } from "../api";
 import { AppIcon } from "../components/AppIcon";
 import { ManualRecordModal } from "../components/ManualRecordModal";
-import type { AppInfo, DeleteRangePreset, TimelineSegment } from "../types";
+import type { AppInfo, DeleteRangePreset, DeviceInfo, TimelineSegment } from "../types";
 import {
   formatClock,
   formatDuration,
@@ -38,6 +38,8 @@ const ZOOM_LEVELS = [1, 2, 4, 8, 16];
 export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
   const todayStr = useMemo(() => toDateInputValue(new Date()), []);
   const [dateStr, setDateStr] = useState<string>(todayStr);
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("all");
   const [rawSegments, setRawSegments] = useState<TimelineSegment[]>([]);
   const [loading, setLoading] = useState(false);
   const [foldShort, setFoldShort] = useState(true); // Fold <3s fragments on frontend per spec
@@ -66,6 +68,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
   const [appsLoading, setAppsLoading] = useState(false);
   const [appSearch, setAppSearch] = useState("");
   const [selectedAppId, setSelectedAppId] = useState<number | null>(null);
+  const [reassignDeviceId, setReassignDeviceId] = useState<string>("local");
   const [reassigning, setReassigning] = useState(false);
 
   // Manual record create / edit modal state
@@ -92,19 +95,38 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
   const loadSegments = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api.getTimelineSegments(dayRange.startTs, dayRange.endTs);
+      const [data, devList] = await Promise.all([
+        api.getTimelineSegments(dayRange.startTs, dayRange.endTs, selectedDeviceId),
+        api.listDevices(),
+      ]);
       setRawSegments(data);
+      setDevices(devList);
     } catch (err) {
       onNotify(`加载时间轴失败：${String(err)}`, "error");
     } finally {
       setLoading(false);
     }
-  }, [dayRange.startTs, dayRange.endTs, onNotify]);
+  }, [dayRange.startTs, dayRange.endTs, selectedDeviceId, onNotify]);
 
   useEffect(() => {
     loadSegments();
     setBrushStart(null);
     setBrushEnd(null);
+  }, [loadSegments]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void api.onDeviceSyncCompleted(() => {
+      void loadSegments();
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
   }, [loadSegments]);
 
   const openReassignModal = useCallback(
@@ -114,6 +136,9 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
         | { mode: "range"; startTs: number; endTs: number },
     ) => {
       setReassignTarget(target);
+      if (target.mode === "range") {
+        setReassignDeviceId(selectedDeviceId === "all" ? "local" : selectedDeviceId);
+      }
       setAppSearch("");
       setSelectedAppId(null);
       setAppsLoading(true);
@@ -127,7 +152,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
         setAppsLoading(false);
       }
     },
-    [onNotify],
+    [onNotify, selectedDeviceId],
   );
 
   const filteredModalApps = useMemo(() => {
@@ -160,6 +185,8 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
           reassignTarget.startTs,
           reassignTarget.endTs,
           selectedAppId,
+          null,
+          devices.length > 1 ? reassignDeviceId : null,
         );
         onNotify(
           res.affectedSegments > 0
@@ -223,12 +250,42 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
     [segments],
   );
 
+  const activeTracks = useMemo(() => {
+    const map = new Map<string, { deviceId: string; deviceName: string; platform: string; segments: TimelineSegment[] }>();
+    for (const seg of segments) {
+      const key = seg.deviceId || "local";
+      const existing = map.get(key);
+      if (existing) {
+        existing.segments.push(seg);
+      } else {
+        map.set(key, {
+          deviceId: key,
+          deviceName: seg.deviceName || (key === "local" ? "本机电脑" : key),
+          platform: seg.platform || (key === "local" ? "windows" : "android"),
+          segments: [seg],
+        });
+      }
+    }
+    const list = Array.from(map.values());
+    list.sort((a, b) => {
+      if (a.deviceId === "local") return -1;
+      if (b.deviceId === "local") return 1;
+      return a.deviceName.localeCompare(b.deviceName);
+    });
+    return list;
+  }, [segments]);
+
+  const isMultiTrack = activeTracks.length > 1;
+
   // SVG dimensions
   const baseWidth = 960;
   const svgWidth = baseWidth * zoom;
-  const svgHeight = 132;
-  const trackY = 44;
-  const trackHeight = 56;
+  const trackStartY = 44;
+  const trackHeight = isMultiTrack ? 44 : 56;
+  const trackGap = isMultiTrack ? 26 : 0;
+  const trackCount = Math.max(1, activeTracks.length);
+  const totalTracksHeight = trackCount * trackHeight + (trackCount - 1) * trackGap;
+  const svgHeight = trackStartY + totalTracksHeight + 28;
 
   // Tick step in minutes based on zoom
   const tickMinutes = zoom >= 16 ? 5 : zoom >= 8 ? 15 : zoom >= 4 ? 30 : zoom >= 2 ? 60 : 120;
@@ -329,6 +386,35 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {devices.length > 1 && (
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => setSelectedDeviceId("all")}
+                className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+                  selectedDeviceId === "all"
+                    ? "bg-white text-indigo-600 shadow-xs dark:bg-slate-900 dark:text-indigo-400"
+                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                }`}
+              >
+                全部设备
+              </button>
+              {devices.map((dev) => (
+                <button
+                  key={dev.id}
+                  type="button"
+                  onClick={() => setSelectedDeviceId(dev.id)}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+                    selectedDeviceId === dev.id
+                      ? "bg-white text-indigo-600 shadow-xs dark:bg-slate-900 dark:text-indigo-400"
+                      : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                  }`}
+                >
+                  {dev.name}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             type="button"
             onClick={() => setManualModalState({ open: true, mode: "create" })}
@@ -436,15 +522,48 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
             onMouseLeave={() => setHoveredSeg(null)}
             className="block cursor-crosshair select-none"
           >
-            {/* Background Track */}
-            <rect
-              x={0}
-              y={trackY}
-              width={svgWidth}
-              height={trackHeight}
-              rx={6}
-              className="fill-slate-200/70 dark:fill-slate-800/80"
-            />
+            {/* Background Track(s) */}
+            {(isMultiTrack
+              ? activeTracks
+              : [
+                  {
+                    deviceId: selectedDeviceId === "all" ? "local" : selectedDeviceId,
+                    deviceName: "",
+                    platform: "windows",
+                    segments,
+                  },
+                ]
+            ).map((track, trackIdx) => {
+              const y = trackStartY + trackIdx * (trackHeight + trackGap);
+              return (
+                <g key={track.deviceId}>
+                  {isMultiTrack && (
+                    <text
+                      x={6}
+                      y={y - 7}
+                      fontSize={10.5}
+                      fontWeight={600}
+                      className={
+                        track.platform === "android"
+                          ? "fill-emerald-600 dark:fill-emerald-400"
+                          : "fill-slate-600 dark:fill-slate-300"
+                      }
+                    >
+                      {track.deviceName}
+                      {track.platform === "android" ? " (Android)" : " (PC)"}
+                    </text>
+                  )}
+                  <rect
+                    x={0}
+                    y={y}
+                    width={svgWidth}
+                    height={trackHeight}
+                    rx={6}
+                    className="fill-slate-200/70 dark:fill-slate-800/80"
+                  />
+                </g>
+              );
+            })}
 
             {/* Grid & Ticks */}
             {ticks.map((t) => {
@@ -455,7 +574,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                     x1={x}
                     y1={28}
                     x2={x}
-                    y2={trackY + trackHeight + 8}
+                    y2={trackStartY + totalTracksHeight + 8}
                     strokeWidth={t.major ? 1 : 0.6}
                     className={
                       t.major
@@ -476,41 +595,51 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
               );
             })}
 
-            {/* Usage Segments */}
-            {segments.map((seg) => {
-              const startOff = Math.max(0, seg.startTs - dayRange.startTs);
-              const endOff = Math.min(DAY_SECONDS, seg.endTs - dayRange.startTs);
-              const x = (startOff / DAY_SECONDS) * svgWidth;
-              const w = Math.max(1.5, ((endOff - startOff) / DAY_SECONDS) * svgWidth);
+            {/* Usage Segments per track */}
+            {(isMultiTrack
+              ? activeTracks
+              : [{ deviceId: "single", deviceName: "", platform: "windows", segments }]
+            ).map((track, trackIdx) => {
+              const y = trackStartY + trackIdx * (trackHeight + trackGap);
               return (
-                <rect
-                  key={seg.id}
-                  x={x}
-                  y={trackY + 4}
-                  width={w}
-                  height={trackHeight - 8}
-                  rx={2}
-                  fill={seg.categoryColor}
-                  fillOpacity={0.9}
-                  className="transition-opacity hover:opacity-100"
-                  onMouseEnter={(e) =>
-                    setHoveredSeg({ seg, x: e.clientX, y: e.clientY })
-                  }
-                  onMouseMove={(e) =>
-                    setHoveredSeg({ seg, x: e.clientX, y: e.clientY })
-                  }
-                  onMouseLeave={() => setHoveredSeg(null)}
-                />
+                <g key={`segs-${track.deviceId}`}>
+                  {track.segments.map((seg) => {
+                    const startOff = Math.max(0, seg.startTs - dayRange.startTs);
+                    const endOff = Math.min(DAY_SECONDS, seg.endTs - dayRange.startTs);
+                    const x = (startOff / DAY_SECONDS) * svgWidth;
+                    const w = Math.max(1.5, ((endOff - startOff) / DAY_SECONDS) * svgWidth);
+                    return (
+                      <rect
+                        key={seg.id}
+                        x={x}
+                        y={y + 4}
+                        width={w}
+                        height={trackHeight - 8}
+                        rx={2}
+                        fill={seg.categoryColor}
+                        fillOpacity={0.9}
+                        className="transition-opacity hover:opacity-100"
+                        onMouseEnter={(e) =>
+                          setHoveredSeg({ seg, x: e.clientX, y: e.clientY })
+                        }
+                        onMouseMove={(e) =>
+                          setHoveredSeg({ seg, x: e.clientX, y: e.clientY })
+                        }
+                        onMouseLeave={() => setHoveredSeg(null)}
+                      />
+                    );
+                  })}
+                </g>
               );
             })}
 
-            {/* Brush Overlay */}
+            {/* Brush Overlay spanning all tracks */}
             {brushStart !== null && brushEnd !== null && Math.abs(brushEnd - brushStart) >= 5 && (
               <rect
                 x={(Math.min(brushStart, brushEnd) / DAY_SECONDS) * svgWidth}
-                y={trackY - 4}
+                y={trackStartY - 4}
                 width={(Math.abs(brushEnd - brushStart) / DAY_SECONDS) * svgWidth}
-                height={trackHeight + 8}
+                height={totalTracksHeight + 8}
                 rx={4}
                 fill="#6366f1"
                 fillOpacity={0.22}
@@ -570,6 +699,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                   onJumpToDelete({
                     startTs: selectionRange.startTs,
                     endTs: selectionRange.endTs,
+                    deviceId: selectedDeviceId === "all" ? "local" : selectedDeviceId,
                   })
                 }
                 className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 font-medium text-white hover:bg-rose-700"
@@ -627,6 +757,11 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
               </span>
             </div>
             <div className="mt-1 text-slate-500 dark:text-slate-400">
+              {devices.length > 1 && (
+                <span className="mr-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  {hoveredSeg.seg.deviceName}
+                </span>
+              )}
               {formatClock(hoveredSeg.seg.startTs)} – {formatClock(hoveredSeg.seg.endTs)} ·{" "}
               <span className="font-medium text-slate-700 dark:text-slate-200">
                 {formatDuration(hoveredSeg.seg.durationSeconds)}
@@ -694,6 +829,11 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
                             <span className="font-medium text-slate-800 dark:text-slate-100">
                               {seg.appName}
                             </span>
+                            {seg.platform === "android" && (
+                              <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                {seg.deviceName || "Android"}
+                              </span>
+                            )}
                             {seg.isManual && (
                               <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
                                 手动
@@ -809,6 +949,26 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
             </div>
 
             <div className="p-5">
+              {reassignTarget.mode === "range" && devices.length > 1 && (
+                <div className="mb-3 flex items-center gap-2 text-xs">
+                  <span className="shrink-0 font-medium text-slate-600 dark:text-slate-400">
+                    作用设备：
+                  </span>
+                  <select
+                    value={reassignDeviceId}
+                    onChange={(e) => setReassignDeviceId(e.target.value)}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  >
+                    {devices.map((dev) => (
+                      <option key={dev.id} value={dev.id}>
+                        {dev.name}
+                      </option>
+                    ))}
+                    <option value="all">全部设备（含手机）</option>
+                  </select>
+                </div>
+              )}
+
               <div className="relative mb-3">
                 <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                 <input

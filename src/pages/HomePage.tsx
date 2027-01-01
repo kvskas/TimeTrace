@@ -3,7 +3,7 @@ import * as echarts from "echarts";
 import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import { AppIcon } from "../components/AppIcon";
-import type { HomeStats } from "../types";
+import type { DeviceInfo, HomeStats } from "../types";
 import {
   formatDuration,
   getDayRange,
@@ -44,6 +44,8 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
   const [customStart, setCustomStart] = useState<string>(todayStr);
   const [customEnd, setCustomEnd] = useState<string>(todayStr);
   const [chartMode, setChartMode] = useState<ChartMode>("category");
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("all");
   const [stats, setStats] = useState<HomeStats | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -75,17 +77,37 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
   const loadStats = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api.getHomeStats(range.startTs, range.endTs);
+      const [data, devList] = await Promise.all([
+        api.getHomeStats(range.startTs, range.endTs, selectedDeviceId),
+        api.listDevices(),
+      ]);
       setStats(data);
+      setDevices(devList);
     } catch (err) {
       onNotify(`加载统计数据失败：${String(err)}`, "error");
     } finally {
       setLoading(false);
     }
-  }, [range.startTs, range.endTs, onNotify]);
+  }, [range.startTs, range.endTs, selectedDeviceId, onNotify]);
 
   useEffect(() => {
     loadStats();
+  }, [loadStats]);
+
+  // Refresh immediately on mobile sync completion
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void api.onDeviceSyncCompleted(() => {
+      void loadStats();
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
   }, [loadStats]);
 
   // Auto refresh every 15s when viewing current day/range
@@ -263,6 +285,45 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Device Filter (only shown when >1 device exists) */}
+          {devices.length > 1 && (
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedDeviceId("all");
+                  setSelectedCategoryId(null);
+                  setSelectedAppId(null);
+                }}
+                className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+                  selectedDeviceId === "all"
+                    ? "bg-white text-indigo-600 shadow-xs dark:bg-slate-900 dark:text-indigo-400"
+                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                }`}
+              >
+                全部设备
+              </button>
+              {devices.map((dev) => (
+                <button
+                  key={dev.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedDeviceId(dev.id);
+                    setSelectedCategoryId(null);
+                    setSelectedAppId(null);
+                  }}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+                    selectedDeviceId === dev.id
+                      ? "bg-white text-indigo-600 shadow-xs dark:bg-slate-900 dark:text-indigo-400"
+                      : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                  }`}
+                >
+                  {dev.name}
+                </button>
+              ))}
+            </div>
+          )}
+
           {/* Mode Tabs */}
           <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-700 dark:bg-slate-800">
             {(
@@ -362,6 +423,13 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
           <p className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100">
             {formatDuration(stats?.totalSeconds ?? 0)}
           </p>
+          {selectedDeviceId === "all" && (stats?.byDevice.length ?? 0) > 1 && (
+            <p className="mt-1 truncate text-[11px] text-slate-500 dark:text-slate-400">
+              {stats?.byDevice
+                .map((d) => `${d.deviceName} ${formatDuration(d.durationSeconds)}`)
+                .join(" · ")}
+            </p>
+          )}
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">活跃应用数</p>
@@ -490,6 +558,11 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
                           <span className="truncate text-sm font-medium text-slate-800 dark:text-slate-100">
                             {app.name}
                           </span>
+                          {app.appKey.startsWith("android:") && (
+                            <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                              Android
+                            </span>
+                          )}
                           <span
                             className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
                             style={{

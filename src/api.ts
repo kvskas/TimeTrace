@@ -10,8 +10,10 @@ import type {
   Category,
   ConflictMode,
   DeleteRangePreview,
+  DeviceInfo,
   ExeInspectResult,
   HomeStats,
+  LanSyncStatus,
   ManualSegmentPreview,
   ManualSegmentResult,
   MediaCleanupPreview,
@@ -28,6 +30,7 @@ import type {
   PluginSegment,
   ReassignResult,
   RestoreBackupResult,
+  SyncImportResult,
   TargetDirCheck,
   TimelineSegment,
   TrackingStatus,
@@ -35,17 +38,30 @@ import type {
 
 export const api = {
   // Home & Timeline
-  getHomeStats: (startTs: number, endTs: number) =>
-    invoke<HomeStats>("get_home_stats", { startTs, endTs }),
+  getHomeStats: (startTs: number, endTs: number, deviceId?: string | null) =>
+    invoke<HomeStats>("get_home_stats", {
+      startTs,
+      endTs,
+      deviceId: deviceId && deviceId !== "all" ? deviceId : null,
+    }),
 
-  getTimelineSegments: (dayStartTs: number, dayEndTs: number) =>
-    invoke<TimelineSegment[]>("get_timeline_segments", { dayStartTs, dayEndTs }),
+  getTimelineSegments: (
+    dayStartTs: number,
+    dayEndTs: number,
+    deviceId?: string | null
+  ) =>
+    invoke<TimelineSegment[]>("get_timeline_segments", {
+      dayStartTs,
+      dayEndTs,
+      deviceId: deviceId && deviceId !== "all" ? deviceId : null,
+    }),
 
   // Categories
-  listCategories: () => invoke<Category[]>("list_categories"),
+  listCategories: (deviceId?: string | null) =>
+    invoke<Category[]>("list_categories", { deviceId: deviceId ?? null }),
 
-  createCategory: (name: string, color: string) =>
-    invoke<Category>("create_category", { name, color }),
+  createCategory: (name: string, color: string, platform?: string | null) =>
+    invoke<Category>("create_category", { name, color, platform: platform ?? null }),
 
   updateCategory: (id: number, name: string, color: string) =>
     invoke<void>("update_category", { id, name, color }),
@@ -53,8 +69,8 @@ export const api = {
   deleteCategory: (id: number) => invoke<void>("delete_category", { id }),
 
   // Apps
-  listApps: (includeIgnored = true) =>
-    invoke<AppInfo[]>("list_apps", { includeIgnored }),
+  listApps: (includeIgnored = true, deviceId?: string | null) =>
+    invoke<AppInfo[]>("list_apps", { includeIgnored, deviceId: deviceId ?? null }),
 
   assignAppCategory: (appIds: number[], categoryId: number) =>
     invoke<void>("assign_app_category", { appIds, categoryId }),
@@ -96,18 +112,30 @@ export const api = {
     invoke<AppSettings>("set_autostart", { enabled }),
 
   // Delete Range
-  previewDeleteRange: (startTs: number, endTs: number, appIds?: number[] | null) =>
+  previewDeleteRange: (
+    startTs: number,
+    endTs: number,
+    appIds?: number[] | null,
+    deviceId?: string | null
+  ) =>
     invoke<DeleteRangePreview>("preview_delete_range", {
       startTs,
       endTs,
       appIds: appIds && appIds.length > 0 ? appIds : null,
+      deviceId: deviceId && deviceId !== "all" ? deviceId : null,
     }),
 
-  executeDeleteRange: (startTs: number, endTs: number, appIds?: number[] | null) =>
+  executeDeleteRange: (
+    startTs: number,
+    endTs: number,
+    appIds?: number[] | null,
+    deviceId?: string | null
+  ) =>
     invoke<DeleteRangePreview>("execute_delete_range", {
       startTs,
       endTs,
       appIds: appIds && appIds.length > 0 ? appIds : null,
+      deviceId: deviceId && deviceId !== "all" ? deviceId : null,
     }),
 
   // Reassign Segments
@@ -118,13 +146,15 @@ export const api = {
     startTs: number,
     endTs: number,
     targetAppId: number,
-    sourceAppIds?: number[] | null
+    sourceAppIds?: number[] | null,
+    deviceId?: string | null
   ) =>
     invoke<ReassignResult>("reassign_range", {
       startTs,
       endTs,
       targetAppId,
       sourceAppIds: sourceAppIds && sourceAppIds.length > 0 ? sourceAppIds : null,
+      deviceId: deviceId && deviceId !== "all" ? deviceId : null,
     }),
 
   // Manual Segments & Custom Apps
@@ -336,36 +366,42 @@ export const api = {
     startTs?: number | null;
     endTs?: number | null;
     appIds?: number[] | null;
+    deviceId?: string | null;
   }) =>
     invoke<PluginSegment[]>("query_plugin_segments", {
       startTs: params.startTs ?? null,
       endTs: params.endTs ?? null,
       appIds: params.appIds && params.appIds.length > 0 ? params.appIds : null,
+      deviceId: params.deviceId && params.deviceId !== "all" ? params.deviceId : null,
     }),
 
   queryPluginAudioSegments: (params: {
     startTs?: number | null;
     endTs?: number | null;
     appIds?: number[] | null;
+    deviceId?: string | null;
   }) =>
     invoke<PluginAudioSegment[]>("query_plugin_audio_segments", {
       startTs: params.startTs ?? null,
       endTs: params.endTs ?? null,
       appIds: params.appIds && params.appIds.length > 0 ? params.appIds : null,
+      deviceId: params.deviceId && params.deviceId !== "all" ? params.deviceId : null,
     }),
 
-  getPluginNowPlaying: () =>
-    invoke<NowPlayingInfo | null>("get_plugin_now_playing"),
+  getPluginNowPlaying: (deviceId?: string | null) =>
+    invoke<NowPlayingInfo | null>("get_plugin_now_playing", { deviceId: deviceId ?? null }),
 
   queryPluginMediaPlays: (params: {
     startTs?: number | null;
     endTs?: number | null;
     appIds?: number[] | null;
+    deviceId?: string | null;
   }) =>
     invoke<PluginMediaPlay[]>("query_plugin_media_plays", {
       startTs: params.startTs ?? null,
       endTs: params.endTs ?? null,
       appIds: params.appIds && params.appIds.length > 0 ? params.appIds : null,
+      deviceId: params.deviceId && params.deviceId !== "all" ? params.deviceId : null,
     }),
 
   getPluginMediaCovers: (hashes: string[]) =>
@@ -397,6 +433,57 @@ export const api = {
     }),
 
   openPluginsDir: () => invoke<void>("open_plugins_dir"),
+
+  // Multi-Device & LAN/Offline Sync
+  listDevices: () => invoke<DeviceInfo[]>("list_devices"),
+
+  renameDevice: (deviceId: string, name: string) =>
+    invoke<void>("rename_device", { deviceId, name }),
+
+  deleteDeviceData: (deviceId: string) =>
+    invoke<void>("delete_device_data", { deviceId }),
+
+  getLanSyncStatus: () => invoke<LanSyncStatus>("get_lan_sync_status"),
+
+  startLanSyncServer: (port?: number | null, selectedIp?: string | null) =>
+    invoke<LanSyncStatus>("start_lan_sync_server", {
+      port: port ?? null,
+      selectedIp: selectedIp ?? null,
+    }),
+
+  stopLanSyncServer: () => invoke<LanSyncStatus>("stop_lan_sync_server"),
+
+  setLanSyncAutoStart: (enabled: boolean) =>
+    invoke<LanSyncStatus>("set_lan_sync_auto_start", { enabled }),
+
+  resetSyncToken: () => invoke<LanSyncStatus>("reset_sync_token"),
+
+  pickOfflineSyncFile: async (): Promise<string | null> => {
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: "选择 Android 离线同步包 (.ttsync / .json)",
+      filters: [{ name: "TimeTrace 同步包", extensions: ["ttsync", "json"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  importOfflineSyncFile: (filePath: string) =>
+    invoke<SyncImportResult>("import_offline_sync_file", { filePath }),
+
+  onDeviceSyncCompleted: (
+    handler: (result: SyncImportResult) => void
+  ): Promise<UnlistenFn> =>
+    listen<SyncImportResult>("device-sync-completed", (event) =>
+      handler(event.payload)
+    ),
+
+  onNowPlayingUpdated: (
+    handler: (info: NowPlayingInfo | null) => void
+  ): Promise<UnlistenFn> =>
+    listen<NowPlayingInfo | null>("now-playing-updated", (event) =>
+      handler(event.payload)
+    ),
 
   quitApp: () => invoke<void>("quit_app"),
 };

@@ -5,6 +5,7 @@ export interface Category {
   isSystem: boolean;
   sortOrder: number;
   appCount: number;
+  platform: string;
 }
 
 export interface AppInfo {
@@ -20,7 +21,26 @@ export interface AppInfo {
   categoryName: string;
   categoryColor: string;
   isIgnored: boolean;
+  platform: string;
   totalSeconds: number;
+}
+
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  platform: string;
+  model: string;
+  lastSyncTs: number | null;
+  createdAt: number;
+  totalSeconds: number;
+}
+
+export interface DeviceDurationStat {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  durationSeconds: number;
+  percentage: number;
 }
 
 export interface CategoryStatItem {
@@ -50,6 +70,7 @@ export interface HomeStats {
   totalSeconds: number;
   byCategory: CategoryStatItem[];
   byApp: AppStatItem[];
+  byDevice: DeviceDurationStat[];
 }
 
 export interface TimelineSegment {
@@ -69,6 +90,9 @@ export interface TimelineSegment {
   durationSeconds: number;
   isManual: boolean;
   note: string | null;
+  deviceId: string;
+  deviceName: string;
+  platform: string;
 }
 
 export type ConflictMode = "fill_gaps" | "overwrite";
@@ -153,6 +177,7 @@ export interface DeleteRangePreset {
   startTs: number;
   endTs: number;
   appId?: number;
+  deviceId?: string;
 }
 
 export interface PatinaImportPreview {
@@ -220,6 +245,7 @@ export interface PluginSegment {
   endTs: number;
   durationSeconds: number;
   isManual: boolean;
+  deviceId: string;
 }
 
 export interface PluginAudioSegment {
@@ -228,6 +254,7 @@ export interface PluginAudioSegment {
   startTs: number;
   endTs: number;
   durationSeconds: number;
+  deviceId: string;
 }
 
 export interface PluginMediaPlay {
@@ -241,6 +268,7 @@ export interface PluginMediaPlay {
   startTs: number;
   endTs: number;
   durationSeconds: number;
+  deviceId: string;
 }
 
 export interface NowPlayingInfo {
@@ -255,6 +283,8 @@ export interface NowPlayingInfo {
   coverHash: string | null;
   coverDataUrl: string | null;
   startedAtTs: number | null;
+  deviceId?: string | null;
+  deviceName?: string | null;
 }
 
 export interface MediaRetentionSettings {
@@ -297,4 +327,29 @@ export interface BackupFileInfo {
 export interface RestoreBackupResult {
   restoredFileName: string;
   safetyBackupFileName: string;
+}
+
+export interface SyncImportResult {
+  deviceId: string;
+  deviceName: string;
+  upsertedApps: number;
+  insertedUsageSegments: number;
+  skippedDuplicateUsageSegments: number;
+  insertedMediaPlays: number;
+  skippedDuplicateMediaPlays: number;
+  insertedAudioSegments: number;
+  savedCovers: number;
+  syncedAtTs: number;
+}
+
+export interface LanSyncStatus {
+  running: boolean;
+  autoStart: boolean;
+  port: number | null;
+  lanIps: string[];
+  selectedIp: string | null;
+  token: string;
+  pairingUri: string | null;
+  lastSyncTs: number | null;
+  lastSyncDeviceName: string | null;
 }

@@ -9,6 +9,12 @@ pub struct Category {
     pub is_system: bool,
     pub sort_order: i64,
     pub app_count: i64,
+    #[serde(default = "default_windows_platform")]
+    pub platform: String,
+}
+
+fn default_windows_platform() -> String {
+    "windows".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,9 +32,32 @@ pub struct AppInfo {
     pub category_name: String,
     pub category_color: String,
     pub is_ignored: bool,
+    pub platform: String,
     pub first_seen_at: i64,
     pub last_seen_at: i64,
     pub total_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub model: String,
+    pub last_sync_ts: Option<i64>,
+    pub created_at: i64,
+    pub total_seconds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceDurationStat {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub duration_seconds: i64,
+    pub percentage: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +95,7 @@ pub struct HomeStats {
     pub total_seconds: i64,
     pub by_category: Vec<CategoryStat>,
     pub by_app: Vec<AppStat>,
+    pub by_device: Vec<DeviceDurationStat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +117,9 @@ pub struct TimelineSegment {
     pub duration_seconds: i64,
     pub is_manual: bool,
     pub note: Option<String>,
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +296,7 @@ pub struct PluginSegment {
     pub end_ts: i64,
     pub duration_seconds: i64,
     pub is_manual: bool,
+    pub device_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +307,7 @@ pub struct PluginAudioSegment {
     pub start_ts: i64,
     pub end_ts: i64,
     pub duration_seconds: i64,
+    pub device_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +323,7 @@ pub struct PluginMediaPlay {
     pub start_ts: i64,
     pub end_ts: i64,
     pub duration_seconds: i64,
+    pub device_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +340,10 @@ pub struct NowPlayingInfo {
     pub cover_hash: Option<String>,
     pub cover_data_url: Option<String>,
     pub started_at_ts: Option<i64>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -365,4 +405,177 @@ pub struct BackupFileInfo {
 pub struct RestoreBackupResult {
     pub restored_file_name: String,
     pub safety_backup_file_name: String,
+}
+
+// ==================== Multi-Device Sync DTOs ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDeviceMeta {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAppItem {
+    pub app_key: String,
+    #[serde(default)]
+    pub package_name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub icon_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncUsageSegmentItem {
+    pub remote_uid: String,
+    pub app_key: String,
+    pub start_ts: i64,
+    pub end_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncMediaPlayItem {
+    pub remote_uid: String,
+    #[serde(default)]
+    pub app_key: String,
+    #[serde(default)]
+    pub source_app_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    #[serde(default)]
+    pub cover_hash: Option<String>,
+    pub start_ts: i64,
+    pub end_ts: i64,
+    #[serde(default)]
+    pub also_record_audio_segment: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPayload {
+    pub protocol_version: u32,
+    pub device: SyncDeviceMeta,
+    #[serde(default)]
+    pub apps: Vec<SyncAppItem>,
+    #[serde(default)]
+    pub usage_segments: Vec<SyncUsageSegmentItem>,
+    #[serde(default)]
+    pub media_plays: Vec<SyncMediaPlayItem>,
+    #[serde(default)]
+    pub covers: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncImportResult {
+    pub device_id: String,
+    pub device_name: String,
+    pub upserted_apps: usize,
+    pub inserted_usage_segments: usize,
+    pub skipped_duplicate_usage_segments: usize,
+    pub inserted_media_plays: usize,
+    pub skipped_duplicate_media_plays: usize,
+    pub inserted_audio_segments: usize,
+    pub saved_covers: usize,
+    pub synced_at_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanSyncStatus {
+    pub running: bool,
+    pub auto_start: bool,
+    pub port: Option<u16>,
+    pub lan_ips: Vec<String>,
+    pub selected_ip: Option<String>,
+    pub token: String,
+    pub pairing_uri: Option<String>,
+    pub last_sync_ts: Option<i64>,
+    pub last_sync_device_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteNowPlayingPush {
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    pub package_name: String,
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    pub is_playing: bool,
+    #[serde(default)]
+    pub cover_hash: Option<String>,
+    #[serde(default)]
+    pub cover_base64: Option<String>,
+    #[serde(default)]
+    pub started_at_ts: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCategoryItem {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+    pub is_system: bool,
+    pub sort_order: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAppCategoryBinding {
+    pub app_key: String,
+    pub category_id: i64,
+    pub category_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCategoriesSnapshot {
+    pub categories: Vec<SyncCategoryItem>,
+    pub app_categories: Vec<SyncAppCategoryBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCreateCategoryItem {
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCategoryAssignmentItem {
+    pub app_key: String,
+    pub category_name: String,
+    #[serde(default)]
+    pub category_color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCategoryChangeRequest {
+    #[serde(default)]
+    pub create_categories: Vec<SyncCreateCategoryItem>,
+    #[serde(default)]
+    pub assignments: Vec<SyncCategoryAssignmentItem>,
 }
