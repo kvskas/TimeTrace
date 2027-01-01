@@ -909,9 +909,7 @@ pub fn preview_plugin_media_cleanup(
     if let Some(c) = state.tracker.active_cover_hash() {
         protected.push(c);
     }
-    if let Some(c) = state.sync_server.active_cover_hash() {
-        protected.push(c);
-    }
+    protected.extend(state.sync_server.active_cover_hashes());
     state.db.preview_media_cleanup_with_protected(
         chrono::Utc::now().timestamp(),
         days,
@@ -939,9 +937,7 @@ pub fn run_plugin_media_cleanup(
     if let Some(c) = state.tracker.active_cover_hash() {
         protected.push(c);
     }
-    if let Some(c) = state.sync_server.active_cover_hash() {
-        protected.push(c);
-    }
+    protected.extend(state.sync_server.active_cover_hashes());
     state.db.execute_media_cleanup_with_protected(
         chrono::Utc::now().timestamp(),
         days,

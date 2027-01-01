@@ -149,14 +149,48 @@ unsafe fn is_trackable_foreground_window(hwnd: HWND) -> bool {
     )
 }
 
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
-static NAME_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+const MAX_APP_CACHE_ENTRIES: usize = 512;
+const CACHE_MISS_RETRY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn icon_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+struct IconCacheEntry {
+    value: Option<String>,
+    last_used: std::time::Instant,
+    is_miss: bool,
+}
+
+struct NameCacheEntry {
+    value: String,
+    last_used: std::time::Instant,
+    is_fallback: bool,
+}
+
+fn evict_if_full<T>(
+    map: &mut HashMap<String, T>,
+    max_entries: usize,
+    get_ts: impl Fn(&T) -> std::time::Instant,
+) {
+    if map.len() < max_entries {
+        return;
+    }
+    let remove_count = (max_entries / 4).max(1);
+    let mut entries: Vec<(String, std::time::Instant)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), get_ts(v)))
+        .collect();
+    entries.sort_by_key(|(_, ts)| *ts);
+    for (k, _) in entries.into_iter().take(remove_count) {
+        map.remove(&k);
+    }
+}
+
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, IconCacheEntry>>> = OnceLock::new();
+static NAME_CACHE: OnceLock<Mutex<HashMap<String, NameCacheEntry>>> = OnceLock::new();
+
+fn icon_cache() -> &'static Mutex<HashMap<String, IconCacheEntry>> {
     ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn name_cache() -> &'static Mutex<HashMap<String, String>> {
+fn name_cache() -> &'static Mutex<HashMap<String, NameCacheEntry>> {
     NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -502,8 +536,14 @@ fn get_uwp_package_family_name(pid: u32) -> Option<String> {
 }
 
 fn get_cached_display_name(app_key: &str, exe_path: &str, exe_name: &str) -> String {
-    if let Some(cached) = name_cache().lock().get(app_key) {
-        return cached.clone();
+    {
+        let mut cache = name_cache().lock();
+        if let Some(entry) = cache.get_mut(app_key) {
+            if !entry.is_fallback || entry.last_used.elapsed() < CACHE_MISS_RETRY_TTL {
+                entry.last_used = std::time::Instant::now();
+                return entry.value.clone();
+            }
+        }
     }
     let fallback = Path::new(exe_name)
         .file_stem()
@@ -511,11 +551,22 @@ fn get_cached_display_name(app_key: &str, exe_path: &str, exe_name: &str) -> Str
         .unwrap_or(exe_name)
         .to_string();
 
-    let name = extract_file_description(exe_path)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(fallback);
+    let desc = extract_file_description(exe_path).filter(|s| !s.trim().is_empty());
+    let is_fallback = desc.is_none();
+    let name = desc.unwrap_or(fallback);
 
-    name_cache().lock().insert(app_key.to_string(), name.clone());
+    let mut cache = name_cache().lock();
+    if !cache.contains_key(app_key) {
+        evict_if_full(&mut cache, MAX_APP_CACHE_ENTRIES, |e| e.last_used);
+    }
+    cache.insert(
+        app_key.to_string(),
+        NameCacheEntry {
+            value: name.clone(),
+            last_used: std::time::Instant::now(),
+            is_fallback,
+        },
+    );
     name
 }
 
@@ -606,11 +657,28 @@ fn extract_file_description(exe_path: &str) -> Option<String> {
 }
 
 fn get_cached_icon_base64(app_key: &str, exe_path: &str) -> Option<String> {
-    if let Some(cached) = icon_cache().lock().get(app_key) {
-        return cached.clone();
+    {
+        let mut cache = icon_cache().lock();
+        if let Some(entry) = cache.get_mut(app_key) {
+            if !entry.is_miss || entry.last_used.elapsed() < CACHE_MISS_RETRY_TTL {
+                entry.last_used = std::time::Instant::now();
+                return entry.value.clone();
+            }
+        }
     }
     let icon = extract_icon_png_data_url(exe_path);
-    icon_cache().lock().insert(app_key.to_string(), icon.clone());
+    let mut cache = icon_cache().lock();
+    if !cache.contains_key(app_key) {
+        evict_if_full(&mut cache, MAX_APP_CACHE_ENTRIES, |e| e.last_used);
+    }
+    cache.insert(
+        app_key.to_string(),
+        IconCacheEntry {
+            value: icon.clone(),
+            last_used: std::time::Instant::now(),
+            is_miss: icon.is_none(),
+        },
+    );
     icon
 }
 

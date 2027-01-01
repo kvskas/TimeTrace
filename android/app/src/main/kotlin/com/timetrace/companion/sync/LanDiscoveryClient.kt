@@ -30,9 +30,13 @@ class LanDiscoveryClient(
                 }
             }
 
-            val deadline = System.currentTimeMillis() + timeoutMs
+            var deadline = System.currentTimeMillis() + timeoutMs
+            var gotFirstValidReply = false
             val buf = ByteArray(4096)
             while (System.currentTimeMillis() < deadline) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) break
+                socket.soTimeout = remaining.coerceIn(1L, 350L).toInt()
                 try {
                     val incoming = DatagramPacket(buf, buf.size)
                     socket.receive(incoming)
@@ -58,6 +62,10 @@ class LanDiscoveryClient(
                         results[key] = existing.copy(
                             candidateIps = (existing.candidateIps + candidateIps).distinct()
                         )
+                    }
+                    if (!gotFirstValidReply) {
+                        gotFirstValidReply = true
+                        deadline = minOf(deadline, System.currentTimeMillis() + POST_FIRST_REPLY_WINDOW_MS)
                     }
                 } catch (_: SocketTimeoutException) {
                     // Continue polling until deadline.
@@ -96,5 +104,6 @@ class LanDiscoveryClient(
         const val DISCOVERY_UDP_PORT = 47833
         const val PROBE_MAGIC = "TIMETRACE_DISCOVER_V1"
         const val REPLY_MAGIC = "TIMETRACE_HERE_V1"
+        private const val POST_FIRST_REPLY_WINDOW_MS = 350L
     }
 }

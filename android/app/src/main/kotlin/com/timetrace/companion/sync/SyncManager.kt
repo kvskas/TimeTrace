@@ -14,6 +14,9 @@ import com.timetrace.companion.data.prefs.AppPreferences
 import com.timetrace.companion.media.CoverStore
 import com.timetrace.companion.usage.UsageCollector
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -70,24 +73,20 @@ class SyncManager(
 
             runCatching { usageCollector.collectNow() }
 
-            // 1. Probe saved endpoint; fallback to UDP LAN discovery if IP/port changed.
-            var pingResp = syncClient.ping(host, port, token).getOrNull()
+            // 1. Probe saved endpoint with short timeout; fallback to concurrent UDP LAN discovery probes.
+            var pingResp = syncClient.ping(host, port, token, fast = true).getOrNull()
             if (pingResp == null) {
                 val discovered = lanDiscoveryClient.discover()
-                var reconnected = false
-                for (pc in discovered) {
-                    for (ip in pc.candidateIps) {
-                        val candidatePing = syncClient.ping(ip, pc.port, token).getOrNull()
-                        if (candidatePing != null && candidatePing.ok) {
-                            host = ip
-                            port = pc.port
-                            pingResp = candidatePing
-                            preferences.updatePairedEndpoint(ip, pc.port, candidatePing.hostName.ifBlank { pc.hostName })
-                            reconnected = true
-                            break
-                        }
-                    }
-                    if (reconnected) break
+                val match = probeFirstReachable(discovered, token)
+                if (match != null) {
+                    host = match.ip
+                    port = match.port
+                    pingResp = match.ping
+                    preferences.updatePairedEndpoint(
+                        match.ip,
+                        match.port,
+                        match.ping.hostName.ifBlank { match.fallbackHostName }
+                    )
                 }
             }
             if (pingResp == null) {
@@ -309,6 +308,66 @@ class SyncManager(
                 true
             }.getOrDefault(false)
         }
+
+    private data class CandidateEndpoint(
+        val ip: String,
+        val port: Int,
+        val fallbackHostName: String
+    )
+
+    private data class ProbeMatch(
+        val ip: String,
+        val port: Int,
+        val fallbackHostName: String,
+        val ping: PingResponse
+    )
+
+    private suspend fun probeFirstReachable(
+        discovered: List<DiscoveredPc>,
+        token: String
+    ): ProbeMatch? {
+        val seen = LinkedHashSet<Pair<String, Int>>()
+        val candidates = ArrayList<CandidateEndpoint>()
+        for (pc in discovered) {
+            for (rawIp in pc.candidateIps) {
+                val ip = rawIp.trim()
+                if (ip.isEmpty()) continue
+                if (seen.add(ip to pc.port)) {
+                    candidates.add(CandidateEndpoint(ip, pc.port, pc.hostName))
+                }
+            }
+        }
+        if (candidates.isEmpty()) return null
+
+        return coroutineScope {
+            val channel = Channel<ProbeMatch?>(capacity = candidates.size)
+            val jobs = candidates.map { cand ->
+                async(Dispatchers.IO) {
+                    val resp = syncClient.ping(cand.ip, cand.port, token, fast = true).getOrNull()
+                    val match = if (resp != null && resp.ok) {
+                        ProbeMatch(cand.ip, cand.port, cand.fallbackHostName, resp)
+                    } else {
+                        null
+                    }
+                    channel.trySend(match)
+                }
+            }
+            var winner: ProbeMatch? = null
+            try {
+                for (i in 0 until candidates.size) {
+                    val item = channel.receive()
+                    if (item != null) {
+                        winner = item
+                        break
+                    }
+                }
+            } finally {
+                jobs.forEach { it.cancel() }
+                channel.close()
+            }
+            winner
+        }
+    }
 
     companion object {
         internal const val MAX_USAGE_PER_BATCH = 1500

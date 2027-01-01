@@ -1,7 +1,7 @@
 {
   "id": "music-stats",
   "name": "音乐时间统计",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "按需记录后台音频时长与音乐池曲目封面，支持专辑封面墙、伴随前台活动联动分析、24小时分布与每日趋势",
   "author": "TimeTrace",
   "icon": "music",

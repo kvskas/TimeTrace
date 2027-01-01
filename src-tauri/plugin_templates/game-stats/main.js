@@ -63,6 +63,26 @@
       .replace(/'/g, "&#39;");
   }
 
+  const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+  const IMAGE_DATA_URL_RE =
+    /^data:image\/(?:png|jpe?g|webp|gif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i;
+  const RAW_BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
+
+  function sanitizeHexColor(raw, fallback = "#6366f1") {
+    const s = typeof raw === "string" ? raw.trim() : "";
+    return HEX_COLOR_RE.test(s) ? s : fallback;
+  }
+
+  function sanitizeImageSrc(raw) {
+    if (typeof raw !== "string") return null;
+    const s = raw.trim();
+    if (!s) return null;
+    if (s.toLowerCase().startsWith("data:")) {
+      return IMAGE_DATA_URL_RE.test(s) ? s : null;
+    }
+    return RAW_BASE64_RE.test(s) ? `data:image/png;base64,${s}` : null;
+  }
+
   function formatDuration(totalSeconds) {
     const safe = Number.isFinite(totalSeconds) ? totalSeconds : 0;
     const sec = Math.max(0, Math.floor(safe));
@@ -123,11 +143,9 @@
 
   function renderIconHtml(app, large) {
     const cls = large ? "app-icon app-icon-lg" : "app-icon";
-    if (app && app.iconBase64) {
-      const src = app.iconBase64.startsWith("data:")
-        ? app.iconBase64
-        : `data:image/png;base64,${app.iconBase64}`;
-      return `<span class="${cls}"><img src="${escapeHtml(src)}" alt="" /></span>`;
+    const safeSrc = sanitizeImageSrc(app && app.iconBase64);
+    if (safeSrc) {
+      return `<span class="${cls}"><img src="${escapeHtml(safeSrc)}" alt="" /></span>`;
     }
     const ch = (app?.effectiveName || app?.displayName || "?").slice(0, 1).toUpperCase();
     return `<span class="${cls}">${escapeHtml(ch)}</span>`;
@@ -522,7 +540,7 @@
       .map((g, idx) => {
         const pct = denom > 0 ? ((g.totalSeconds / denom) * 100).toFixed(1) : "0.0";
         const barPct = denom > 0 ? Math.max(2, (g.totalSeconds / filtered[0].totalSeconds) * 100) : 0;
-        const color = PALETTE[idx % PALETTE.length];
+        const color = sanitizeHexColor(PALETTE[idx % PALETTE.length]);
         const isSelected = state.selectedAppId === g.app.id;
         const chips = g.tags
           .slice(0, 2)
@@ -881,7 +899,7 @@
         (cat) => `
         <label class="cat-check${catSet.has(cat.id) ? " checked" : ""}">
           <input type="checkbox" data-cat-id="${cat.id}" ${catSet.has(cat.id) ? "checked" : ""} />
-          <span class="cat-dot" style="background:${escapeHtml(cat.color)};"></span>
+          <span class="cat-dot" style="background:${sanitizeHexColor(cat.color)};"></span>
           <span>${escapeHtml(cat.name)}</span>
           <span class="cat-count">${cat.appCount}</span>
         </label>`

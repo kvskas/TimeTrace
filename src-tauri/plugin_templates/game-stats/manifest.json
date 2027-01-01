@@ -1,7 +1,7 @@
 {
   "id": "game-stats",
   "name": "游戏时间统计",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "统计游戏总时长、占比饼图、24小时游玩时段分布、自定义本地标签与单游戏下钻详情",
   "author": "TimeTrace",
   "icon": "gamepad",

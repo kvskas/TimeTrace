@@ -22,6 +22,8 @@ export interface AppInfo {
   categoryColor: string;
   isIgnored: boolean;
   platform: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
   totalSeconds: number;
 }
 
@@ -56,6 +58,8 @@ export interface AppStatItem {
   appId: number;
   appKey: string;
   name: string;
+  displayName: string;
+  customAlias: string | null;
   exeName: string;
   iconBase64: string | null;
   categoryId: number;

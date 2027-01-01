@@ -11,8 +11,8 @@ use crate::models::{
 use crate::patina_import;
 use base64::Engine;
 use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use parking_lot::Mutex;
-use rusqlite::{backup::Backup, params, Connection, OptionalExtension, Transaction};
+use parking_lot::{Mutex, RwLock};
+use rusqlite::{backup::Backup, params, Connection, OpenFlags, OptionalExtension, Transaction};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -37,6 +37,8 @@ const AUTO_BACKUP_MAX_RETENTION_DAYS: u32 = 365;
 
 pub struct Database {
     inner: Mutex<DbInner>,
+    read_conn: Mutex<Option<Connection>>,
+    data_dir: RwLock<PathBuf>,
 }
 
 struct DbInner {
@@ -63,13 +65,16 @@ impl Database {
         }
         let (uncategorized_id, android_uncategorized_id) = init_schema(&conn)?;
         upsert_setting_conn(&conn, "last_app_version", current_version)?;
+        let read_conn = open_read_connection(&db_path)?;
         Ok(Self {
             inner: Mutex::new(DbInner {
                 conn,
-                data_dir,
+                data_dir: data_dir.clone(),
                 uncategorized_id,
                 android_uncategorized_id,
             }),
+            read_conn: Mutex::new(Some(read_conn)),
+            data_dir: RwLock::new(data_dir),
         })
     }
 
@@ -78,12 +83,27 @@ impl Database {
     }
 
     pub fn data_dir(&self) -> PathBuf {
-        self.inner.lock().data_dir.clone()
+        self.data_dir.read().clone()
     }
 
     #[allow(dead_code)]
     pub fn db_path(&self) -> PathBuf {
-        self.inner.lock().data_dir.join(DB_FILENAME)
+        self.data_dir.read().join(DB_FILENAME)
+    }
+
+    /// Execute a read-only query on the dedicated WAL read connection without blocking writers.
+    /// Lock hierarchy: `inner` -> `read_conn` -> `data_dir`. Callers must never hold `inner` here.
+    fn with_read_conn<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&Connection) -> Result<T, String>,
+    {
+        let mut guard = self.read_conn.lock();
+        if guard.is_none() {
+            let db_path = self.data_dir.read().join(DB_FILENAME);
+            *guard = Some(open_read_connection(&db_path)?);
+        }
+        let conn = guard.as_ref().expect("read_conn initialized");
+        f(conn)
     }
 
     pub fn checkpoint(&self) -> Result<(), String> {
@@ -176,17 +196,17 @@ impl Database {
     }
 
     pub fn is_app_ignored(&self, app_id: i64) -> Result<bool, String> {
-        let inner = self.inner.lock();
-        let val: Option<i64> = inner
-            .conn
-            .query_row(
-                "SELECT is_ignored FROM apps WHERE id = ?1",
-                params![app_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("Query is_ignored failed: {}", e))?;
-        Ok(val.unwrap_or(0) != 0)
+        self.with_read_conn(|conn| {
+            let val: Option<i64> = conn
+                .query_row(
+                    "SELECT is_ignored FROM apps WHERE id = ?1",
+                    params![app_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Query is_ignored failed: {}", e))?;
+            Ok(val.unwrap_or(0) != 0)
+        })
     }
 
     /// Insert a new active segment and return its row id.
@@ -230,10 +250,8 @@ impl Database {
         if normalized.is_empty() {
             return Ok(None);
         }
-        let inner = self.inner.lock();
-        inner
-            .conn
-            .query_row(
+        self.with_read_conn(|conn| {
+            conn.query_row(
                 "SELECT id, display_name, custom_alias, is_ignored FROM apps WHERE LOWER(app_key) = ?1 LIMIT 1",
                 params![normalized],
                 |row| {
@@ -252,6 +270,7 @@ impl Database {
             )
             .optional()
             .map_err(|e| format!("Find app by key failed: {}", e))
+        })
     }
 
     // ==================== Audio Segments ====================
@@ -323,57 +342,57 @@ impl Database {
         };
         let norm_device = normalize_device_filter(device_id);
 
-        let inner = self.inner.lock();
-        let mut stmt = inner
-            .conn
-            .prepare(
-                "SELECT s.id, s.app_id, s.start_ts, s.end_ts, s.device_id
-                 FROM audio_segments s
-                 JOIN apps a ON a.id = s.app_id
-                 WHERE a.is_ignored = 0
-                   AND (?1 IS NULL OR s.end_ts > ?1)
-                   AND (?2 IS NULL OR s.start_ts < ?2)
-                   AND (?3 IS NULL OR s.device_id = ?3)
-                 ORDER BY s.start_ts ASC, s.id ASC",
-            )
-            .map_err(|e| format!("Prepare query_audio_segments_lightweight failed: {}", e))?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT s.id, s.app_id, s.start_ts, s.end_ts, s.device_id
+                     FROM audio_segments s
+                     JOIN apps a ON a.id = s.app_id
+                     WHERE a.is_ignored = 0
+                       AND (?1 IS NULL OR s.end_ts > ?1)
+                       AND (?2 IS NULL OR s.start_ts < ?2)
+                       AND (?3 IS NULL OR s.device_id = ?3)
+                     ORDER BY s.start_ts ASC, s.id ASC",
+                )
+                .map_err(|e| format!("Prepare query_audio_segments_lightweight failed: {}", e))?;
 
-        let rows = stmt
-            .query_map(params![start_ts, end_ts, norm_device], |row| {
-                let id: i64 = row.get(0)?;
-                let app_id: i64 = row.get(1)?;
-                let raw_start: i64 = row.get(2)?;
-                let raw_end: i64 = row.get(3)?;
-                let row_device_id: String = row.get(4)?;
-                Ok((id, app_id, raw_start, raw_end, row_device_id))
-            })
-            .map_err(|e| format!("Query audio segments failed: {}", e))?;
+            let rows = stmt
+                .query_map(params![start_ts, end_ts, norm_device], |row| {
+                    let id: i64 = row.get(0)?;
+                    let app_id: i64 = row.get(1)?;
+                    let raw_start: i64 = row.get(2)?;
+                    let raw_end: i64 = row.get(3)?;
+                    let row_device_id: String = row.get(4)?;
+                    Ok((id, app_id, raw_start, raw_end, row_device_id))
+                })
+                .map_err(|e| format!("Query audio segments failed: {}", e))?;
 
-        let mut list = Vec::new();
-        for r in rows {
-            let (id, app_id, raw_start, raw_end, row_device_id) =
-                r.map_err(|e| format!("Read audio segment row failed: {}", e))?;
-            if let Some(ref allowed) = app_filter {
-                if !allowed.contains(&app_id) {
+            let mut list = Vec::new();
+            for r in rows {
+                let (id, app_id, raw_start, raw_end, row_device_id) =
+                    r.map_err(|e| format!("Read audio segment row failed: {}", e))?;
+                if let Some(ref allowed) = app_filter {
+                    if !allowed.contains(&app_id) {
+                        continue;
+                    }
+                }
+                let clipped_start = start_ts.map_or(raw_start, |s| raw_start.max(s));
+                let clipped_end = end_ts.map_or(raw_end, |e| raw_end.min(e));
+                let duration_seconds = clipped_end - clipped_start;
+                if duration_seconds <= 0 {
                     continue;
                 }
+                list.push(PluginAudioSegment {
+                    id,
+                    app_id,
+                    start_ts: clipped_start,
+                    end_ts: clipped_end,
+                    duration_seconds,
+                    device_id: row_device_id,
+                });
             }
-            let clipped_start = start_ts.map_or(raw_start, |s| raw_start.max(s));
-            let clipped_end = end_ts.map_or(raw_end, |e| raw_end.min(e));
-            let duration_seconds = clipped_end - clipped_start;
-            if duration_seconds <= 0 {
-                continue;
-            }
-            list.push(PluginAudioSegment {
-                id,
-                app_id,
-                start_ts: clipped_start,
-                end_ts: clipped_end,
-                duration_seconds,
-                device_id: row_device_id,
-            });
-        }
-        Ok(list)
+            Ok(list)
+        })
     }
 
     // ==================== Media Plays ====================
@@ -494,80 +513,80 @@ impl Database {
         };
         let norm_device = normalize_device_filter(device_id);
 
-        let inner = self.inner.lock();
-        let mut stmt = inner
-            .conn
-            .prepare(
-                "SELECT m.id, m.app_id, m.source_app_id, m.title, m.artist, m.album,
-                        m.cover_hash, m.start_ts, m.end_ts, m.device_id
-                 FROM media_plays m
-                 LEFT JOIN apps a ON a.id = m.app_id
-                 WHERE (a.id IS NULL OR a.is_ignored = 0)
-                   AND (?1 IS NULL OR m.end_ts > ?1)
-                   AND (?2 IS NULL OR m.start_ts < ?2)
-                   AND (?3 IS NULL OR m.device_id = ?3)
-                 ORDER BY m.start_ts ASC, m.id ASC",
-            )
-            .map_err(|e| format!("Prepare query_media_plays failed: {}", e))?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.id, m.app_id, m.source_app_id, m.title, m.artist, m.album,
+                            m.cover_hash, m.start_ts, m.end_ts, m.device_id
+                     FROM media_plays m
+                     LEFT JOIN apps a ON a.id = m.app_id
+                     WHERE (a.id IS NULL OR a.is_ignored = 0)
+                       AND (?1 IS NULL OR m.end_ts > ?1)
+                       AND (?2 IS NULL OR m.start_ts < ?2)
+                       AND (?3 IS NULL OR m.device_id = ?3)
+                     ORDER BY m.start_ts ASC, m.id ASC",
+                )
+                .map_err(|e| format!("Prepare query_media_plays failed: {}", e))?;
 
-        let rows = stmt
-            .query_map(params![start_ts, end_ts, norm_device], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, i64>(8)?,
-                    row.get::<_, String>(9)?,
-                ))
-            })
-            .map_err(|e| format!("Query media plays failed: {}", e))?;
+            let rows = stmt
+                .query_map(params![start_ts, end_ts, norm_device], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, String>(9)?,
+                    ))
+                })
+                .map_err(|e| format!("Query media plays failed: {}", e))?;
 
-        let mut list = Vec::new();
-        for r in rows {
-            let (
-                id,
-                app_id,
-                source_app_id,
-                title,
-                artist,
-                album,
-                cover_hash,
-                raw_start,
-                raw_end,
-                row_device_id,
-            ) = r.map_err(|e| format!("Read media play row failed: {}", e))?;
-            if let Some(ref allowed) = app_filter {
-                match app_id {
-                    Some(aid) if allowed.contains(&aid) => {}
-                    _ => continue,
+            let mut list = Vec::new();
+            for r in rows {
+                let (
+                    id,
+                    app_id,
+                    source_app_id,
+                    title,
+                    artist,
+                    album,
+                    cover_hash,
+                    raw_start,
+                    raw_end,
+                    row_device_id,
+                ) = r.map_err(|e| format!("Read media play row failed: {}", e))?;
+                if let Some(ref allowed) = app_filter {
+                    match app_id {
+                        Some(aid) if allowed.contains(&aid) => {}
+                        _ => continue,
+                    }
                 }
+                let clipped_start = start_ts.map_or(raw_start, |s| raw_start.max(s));
+                let clipped_end = end_ts.map_or(raw_end, |e| raw_end.min(e));
+                let duration_seconds = clipped_end - clipped_start;
+                if duration_seconds <= 0 {
+                    continue;
+                }
+                list.push(PluginMediaPlay {
+                    id,
+                    app_id,
+                    source_app_id,
+                    title,
+                    artist,
+                    album,
+                    cover_hash,
+                    start_ts: clipped_start,
+                    end_ts: clipped_end,
+                    duration_seconds,
+                    device_id: row_device_id,
+                });
             }
-            let clipped_start = start_ts.map_or(raw_start, |s| raw_start.max(s));
-            let clipped_end = end_ts.map_or(raw_end, |e| raw_end.min(e));
-            let duration_seconds = clipped_end - clipped_start;
-            if duration_seconds <= 0 {
-                continue;
-            }
-            list.push(PluginMediaPlay {
-                id,
-                app_id,
-                source_app_id,
-                title,
-                artist,
-                album,
-                cover_hash,
-                start_ts: clipped_start,
-                end_ts: clipped_end,
-                duration_seconds,
-                device_id: row_device_id,
-            });
-        }
-        Ok(list)
+            Ok(list)
+        })
     }
 
     /// Preview how many single-play expired tracks and orphan cover files would be cleaned up.
@@ -593,13 +612,12 @@ impl Database {
         let days = retention_days.clamp(1, 3650) as i64;
         let cutoff = now_ts.saturating_sub(days.saturating_mul(86_400));
 
-        let (eligible_count, remaining_hashes, unlinked_hashes, data_dir) = {
-            let inner = self.inner.lock();
-            let eligible_ids = query_eligible_single_play_ids(&inner.conn, cutoff)?;
+        let data_dir = self.data_dir();
+        let (eligible_count, remaining_hashes, unlinked_hashes) = self.with_read_conn(|conn| {
+            let eligible_ids = query_eligible_single_play_ids(conn, cutoff)?;
             let eligible_set: HashSet<i64> = eligible_ids.iter().copied().collect();
 
-            let mut stmt = inner
-                .conn
+            let mut stmt = conn
                 .prepare("SELECT id, cover_hash FROM media_plays WHERE cover_hash IS NOT NULL")
                 .map_err(|e| format!("Prepare cover ref scan failed: {}", e))?;
             let rows = stmt
@@ -622,8 +640,8 @@ impl Database {
                     remaining.insert(trimmed);
                 }
             }
-            (eligible_ids.len(), remaining, unlinked, inner.data_dir.clone())
-        };
+            Ok((eligible_ids.len(), remaining, unlinked))
+        })?;
 
         let orphans = crate::media_covers::find_orphan_covers_with_grace(
             &data_dir,
@@ -765,16 +783,15 @@ impl Database {
     // ==================== Settings ====================
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, String> {
-        let inner = self.inner.lock();
-        inner
-            .conn
-            .query_row(
+        self.with_read_conn(|conn| {
+            conn.query_row(
                 "SELECT value FROM settings WHERE key = ?1",
                 params![key],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| format!("Get setting {} failed: {}", key, e))
+        })
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
@@ -890,8 +907,11 @@ impl Database {
     }
 
     pub fn create_manual_backup(&self, now_ts: i64) -> Result<BackupFileInfo, String> {
-        let inner = self.inner.lock();
-        create_backup_from_conn(&inner.conn, &inner.data_dir, BackupKind::Manual, None, now_ts)
+        let pending = {
+            let inner = self.inner.lock();
+            copy_backup_to_tmp(&inner.conn, &inner.data_dir, BackupKind::Manual, None, now_ts)?
+        };
+        verify_and_finalize_backup(pending)
     }
 
     pub fn is_scheduled_backup_due(&self, now_ts: i64) -> Result<bool, String> {
@@ -917,17 +937,18 @@ impl Database {
             return Ok(None);
         }
         let retention_days = self.get_backup_settings()?.retention_days;
-        let (info, backups_dir) = {
+        let pending = {
             let inner = self.inner.lock();
-            let created = create_backup_from_conn(
+            copy_backup_to_tmp(
                 &inner.conn,
                 &inner.data_dir,
                 BackupKind::Scheduled,
                 None,
                 now_ts,
-            )?;
-            (created, inner.data_dir.join(BACKUPS_DIR_NAME))
+            )?
         };
+        let backups_dir = pending.final_path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.backups_dir());
+        let info = verify_and_finalize_backup(pending)?;
         self.set_setting("last_auto_backup_ts", &now_ts.to_string())?;
         self.set_setting("last_auto_backup_date", &local_ymd_from_ts(now_ts))?;
         prune_scheduled_backups(&backups_dir, now_ts, retention_days);
@@ -946,14 +967,13 @@ impl Database {
 
     pub fn restore_from_backup(&self, file_name: &str) -> Result<RestoreBackupResult, String> {
         validate_backup_file_name(file_name)?;
-        let mut inner = self.inner.lock();
-        let backups_dir = inner.data_dir.join(BACKUPS_DIR_NAME);
+        let backups_dir = self.backups_dir();
         let backup_path = backups_dir.join(file_name);
         if !backup_path.is_file() {
             return Err("目标备份文件不存在".to_string());
         }
 
-        // Validate candidate backup before modifying live database
+        // Validate candidate backup BEFORE locking the live database writer
         let src_conn = Connection::open(&backup_path)
             .map_err(|e| format!("无法打开备份文件 {:?}: {}", backup_path, e))?;
         let src_check: String = src_conn
@@ -975,39 +995,47 @@ impl Database {
             }
         }
 
-        // Create safety snapshot of current live database before overwriting
-        let safety = create_backup_from_conn(
-            &inner.conn,
-            &inner.data_dir,
-            BackupKind::PreRestore,
-            None,
-            Utc::now().timestamp(),
-        )?;
-        prune_backups_by_kind_count(&backups_dir, BackupKind::PreRestore, PRE_RESTORE_MAX_KEEP);
+        let safety = {
+            let mut inner = self.inner.lock();
+            // Close read_conn before overwriting the live database via SQLite Backup API
+            *self.read_conn.lock() = None;
 
-        // Restore contents from backup snapshot into live connection
-        {
-            let backup = Backup::new(&src_conn, &mut inner.conn)
-                .map_err(|e| format!("初始化数据库恢复失败: {}", e))?;
-            backup
-                .run_to_completion(100, Duration::from_millis(10), None)
-                .map_err(|e| format!("执行数据库恢复失败: {}", e))?;
-        }
-        drop(src_conn);
+            // Create safety snapshot of current live database before overwriting
+            let safety = create_backup_from_conn(
+                &inner.conn,
+                &inner.data_dir,
+                BackupKind::PreRestore,
+                None,
+                Utc::now().timestamp(),
+            )?;
+            prune_backups_by_kind_count(&backups_dir, BackupKind::PreRestore, PRE_RESTORE_MAX_KEEP);
 
-        let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        let check: String = inner
-            .conn
-            .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
-            .map_err(|e| format!("恢复后完整性校验失败: {}", e))?;
+            // Restore contents from backup snapshot into live connection
+            {
+                let backup = Backup::new(&src_conn, &mut inner.conn)
+                    .map_err(|e| format!("初始化数据库恢复失败: {}", e))?;
+                backup
+                    .run_to_completion(100, Duration::from_millis(10), None)
+                    .map_err(|e| format!("执行数据库恢复失败: {}", e))?;
+            }
+            drop(src_conn);
+
+            let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let (new_uncat_id, new_android_uncat_id) = init_schema(&inner.conn)?;
+            upsert_setting_conn(&inner.conn, "last_app_version", env!("CARGO_PKG_VERSION"))?;
+            inner.uncategorized_id = new_uncat_id;
+            inner.android_uncategorized_id = new_android_uncat_id;
+            safety
+        };
+
+        // Run post-restore integrity check on the read connection outside the write lock
+        let check: String = self.with_read_conn(|conn| {
+            conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+                .map_err(|e| format!("恢复后完整性校验失败: {}", e))
+        })?;
         if check != "ok" {
             return Err(format!("恢复后数据库校验异常: {}", check));
         }
-
-        let (new_uncat_id, new_android_uncat_id) = init_schema(&inner.conn)?;
-        upsert_setting_conn(&inner.conn, "last_app_version", env!("CARGO_PKG_VERSION"))?;
-        inner.uncategorized_id = new_uncat_id;
-        inner.android_uncategorized_id = new_android_uncat_id;
 
         Ok(RestoreBackupResult {
             restored_file_name: file_name.to_string(),
@@ -1124,7 +1152,6 @@ impl Database {
         device_id: Option<&str>,
     ) -> Result<Vec<Category>, String> {
         let norm_device = normalize_device_filter(device_id);
-        let inner = self.inner.lock();
         let (sql, bind_platform): (&str, Option<&str>) = match norm_device.as_deref() {
             None => (
                 "SELECT c.id, c.name, c.color, c.is_system, c.sort_order,
@@ -1155,40 +1182,41 @@ impl Database {
             ),
         };
 
-        let mut stmt = inner
-            .conn
-            .prepare(sql)
-            .map_err(|e| format!("Prepare list_categories failed: {}", e))?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(sql)
+                .map_err(|e| format!("Prepare list_categories failed: {}", e))?;
 
-        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Category> {
-            Ok(Category {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                color: row.get(2)?,
-                is_system: row.get::<_, i64>(3)? != 0,
-                sort_order: row.get(4)?,
-                app_count: row.get(5)?,
-                platform: row.get(6)?,
-            })
-        };
+            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Category> {
+                Ok(Category {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    color: row.get(2)?,
+                    is_system: row.get::<_, i64>(3)? != 0,
+                    sort_order: row.get(4)?,
+                    app_count: row.get(5)?,
+                    platform: row.get(6)?,
+                })
+            };
 
-        let mut list = Vec::new();
-        if let Some(p) = bind_platform {
-            let rows = stmt
-                .query_map(params![p], map_row)
-                .map_err(|e| format!("Query categories failed: {}", e))?;
-            for item in rows {
-                list.push(item.map_err(|e| format!("Row read failed: {}", e))?);
+            let mut list = Vec::new();
+            if let Some(p) = bind_platform {
+                let rows = stmt
+                    .query_map(params![p], map_row)
+                    .map_err(|e| format!("Query categories failed: {}", e))?;
+                for item in rows {
+                    list.push(item.map_err(|e| format!("Row read failed: {}", e))?);
+                }
+            } else {
+                let rows = stmt
+                    .query_map([], map_row)
+                    .map_err(|e| format!("Query categories failed: {}", e))?;
+                for item in rows {
+                    list.push(item.map_err(|e| format!("Row read failed: {}", e))?);
+                }
             }
-        } else {
-            let rows = stmt
-                .query_map([], map_row)
-                .map_err(|e| format!("Query categories failed: {}", e))?;
-            for item in rows {
-                list.push(item.map_err(|e| format!("Row read failed: {}", e))?);
-            }
-        }
-        Ok(list)
+            Ok(list)
+        })
     }
 
     pub fn create_category(&self, name: &str, color: &str) -> Result<Category, String> {
@@ -1337,7 +1365,6 @@ impl Database {
         } else {
             " AND a.is_ignored = 0"
         };
-        let inner = self.inner.lock();
 
         let (sql, bind_device): (String, Option<String>) = match norm_device.as_deref() {
             None => (
@@ -1389,56 +1416,57 @@ impl Database {
             ),
         };
 
-        let mut stmt = inner
-            .conn
-            .prepare(&sql)
-            .map_err(|e| format!("Prepare list_apps failed: {}", e))?;
-        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AppInfo> {
-            let display_name: String = row.get(3)?;
-            let custom_alias: Option<String> = row.get(4)?;
-            let effective_name = custom_alias
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&display_name)
-                .to_string();
-            Ok(AppInfo {
-                id: row.get(0)?,
-                app_key: row.get(1)?,
-                exe_name: row.get(2)?,
-                display_name,
-                custom_alias,
-                effective_name,
-                exe_path: row.get(5)?,
-                icon_base64: row.get(6)?,
-                category_id: row.get(7)?,
-                category_name: row.get(8)?,
-                category_color: row.get(9)?,
-                is_ignored: row.get::<_, i64>(10)? != 0,
-                platform: row.get(11)?,
-                first_seen_at: row.get(12)?,
-                last_seen_at: row.get(13)?,
-                total_seconds: row.get(14)?,
-            })
-        };
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| format!("Prepare list_apps failed: {}", e))?;
+            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AppInfo> {
+                let display_name: String = row.get(3)?;
+                let custom_alias: Option<String> = row.get(4)?;
+                let effective_name = custom_alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&display_name)
+                    .to_string();
+                Ok(AppInfo {
+                    id: row.get(0)?,
+                    app_key: row.get(1)?,
+                    exe_name: row.get(2)?,
+                    display_name,
+                    custom_alias,
+                    effective_name,
+                    exe_path: row.get(5)?,
+                    icon_base64: row.get(6)?,
+                    category_id: row.get(7)?,
+                    category_name: row.get(8)?,
+                    category_color: row.get(9)?,
+                    is_ignored: row.get::<_, i64>(10)? != 0,
+                    platform: row.get(11)?,
+                    first_seen_at: row.get(12)?,
+                    last_seen_at: row.get(13)?,
+                    total_seconds: row.get(14)?,
+                })
+            };
 
-        let mut list = Vec::new();
-        if let Some(dev_id) = bind_device {
-            let rows = stmt
-                .query_map(params![dev_id], map_row)
-                .map_err(|e| format!("Query apps failed: {}", e))?;
-            for item in rows {
-                list.push(item.map_err(|e| format!("Row read failed: {}", e))?);
+            let mut list = Vec::new();
+            if let Some(dev_id) = bind_device {
+                let rows = stmt
+                    .query_map(params![dev_id], map_row)
+                    .map_err(|e| format!("Query apps failed: {}", e))?;
+                for item in rows {
+                    list.push(item.map_err(|e| format!("Row read failed: {}", e))?);
+                }
+            } else {
+                let rows = stmt
+                    .query_map([], map_row)
+                    .map_err(|e| format!("Query apps failed: {}", e))?;
+                for item in rows {
+                    list.push(item.map_err(|e| format!("Row read failed: {}", e))?);
+                }
             }
-        } else {
-            let rows = stmt
-                .query_map([], map_row)
-                .map_err(|e| format!("Query apps failed: {}", e))?;
-            for item in rows {
-                list.push(item.map_err(|e| format!("Row read failed: {}", e))?);
-            }
-        }
-        Ok(list)
+            Ok(list)
+        })
     }
 
     pub fn assign_app_category(&self, app_ids: &[i64], category_id: i64) -> Result<(), String> {
@@ -1552,26 +1580,26 @@ impl Database {
         &self,
         app_key: &str,
     ) -> Result<Option<(i64, String, i64)>, String> {
-        let inner = self.inner.lock();
-        let row: Option<(i64, String, Option<String>, i64)> = inner
-            .conn
-            .query_row(
-                "SELECT id, display_name, custom_alias, category_id FROM apps WHERE app_key = ?1",
-                params![app_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(|e| format!("Query app summary failed: {}", e))?;
+        self.with_read_conn(|conn| {
+            let row: Option<(i64, String, Option<String>, i64)> = conn
+                .query_row(
+                    "SELECT id, display_name, custom_alias, category_id FROM apps WHERE app_key = ?1",
+                    params![app_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| format!("Query app summary failed: {}", e))?;
 
-        Ok(row.map(|(id, display_name, custom_alias, category_id)| {
-            let effective = custom_alias
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&display_name)
-                .to_string();
-            (id, effective, category_id)
-        }))
+            Ok(row.map(|(id, display_name, custom_alias, category_id)| {
+                let effective = custom_alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&display_name)
+                    .to_string();
+                (id, effective, category_id)
+            }))
+        })
     }
 
     /// Create or reuse a custom/manual app or exe-backed app for manual time entry.
@@ -1753,234 +1781,233 @@ impl Database {
         }
 
         let norm_device = normalize_device_filter(device_id);
-        let inner = self.inner.lock();
-        let mut stmt = inner
-            .conn
-            .prepare(
-                "SELECT a.id, a.app_key, a.exe_name, a.display_name, a.custom_alias, a.icon_base64,
-                        c.id, c.name, c.color,
-                        SUM(MIN(s.end_ts, ?2) - MAX(s.start_ts, ?1)) AS dur
-                 FROM usage_segments s
-                 JOIN apps a ON a.id = s.app_id
-                 JOIN categories c ON c.id = a.category_id
-                 WHERE a.is_ignored = 0
-                   AND s.end_ts > ?1
-                   AND s.start_ts < ?2
-                   AND (?3 IS NULL OR s.device_id = ?3)
-                 GROUP BY a.id
-                 HAVING dur > 0
-                 ORDER BY dur DESC",
-            )
-            .map_err(|e| format!("Prepare get_home_stats failed: {}", e))?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.id, a.app_key, a.exe_name, a.display_name, a.custom_alias, a.icon_base64,
+                            c.id, c.name, c.color,
+                            SUM(MIN(s.end_ts, ?2) - MAX(s.start_ts, ?1)) AS dur
+                     FROM usage_segments s
+                     JOIN apps a ON a.id = s.app_id
+                     JOIN categories c ON c.id = a.category_id
+                     WHERE a.is_ignored = 0
+                       AND s.end_ts > ?1
+                       AND s.start_ts < ?2
+                       AND (?3 IS NULL OR s.device_id = ?3)
+                     GROUP BY a.id
+                     HAVING dur > 0
+                     ORDER BY dur DESC",
+                )
+                .map_err(|e| format!("Prepare get_home_stats failed: {}", e))?;
 
-        struct RawAppRow {
-            app_id: i64,
-            app_key: String,
-            exe_name: String,
-            display_name: String,
-            custom_alias: Option<String>,
-            icon_base64: Option<String>,
-            category_id: i64,
-            category_name: String,
-            category_color: String,
-            duration: i64,
-        }
+            struct RawAppRow {
+                app_id: i64,
+                app_key: String,
+                exe_name: String,
+                display_name: String,
+                custom_alias: Option<String>,
+                icon_base64: Option<String>,
+                category_id: i64,
+                category_name: String,
+                category_color: String,
+                duration: i64,
+            }
 
-        let rows = stmt
-            .query_map(params![start_ts, end_ts, norm_device], |row| {
-                Ok(RawAppRow {
-                    app_id: row.get(0)?,
-                    app_key: row.get(1)?,
-                    exe_name: row.get(2)?,
-                    display_name: row.get(3)?,
-                    custom_alias: row.get(4)?,
-                    icon_base64: row.get(5)?,
-                    category_id: row.get(6)?,
-                    category_name: row.get(7)?,
-                    category_color: row.get(8)?,
-                    duration: row.get(9)?,
+            let rows = stmt
+                .query_map(params![start_ts, end_ts, norm_device], |row| {
+                    Ok(RawAppRow {
+                        app_id: row.get(0)?,
+                        app_key: row.get(1)?,
+                        exe_name: row.get(2)?,
+                        display_name: row.get(3)?,
+                        custom_alias: row.get(4)?,
+                        icon_base64: row.get(5)?,
+                        category_id: row.get(6)?,
+                        category_name: row.get(7)?,
+                        category_color: row.get(8)?,
+                        duration: row.get(9)?,
+                    })
                 })
-            })
-            .map_err(|e| format!("Query get_home_stats failed: {}", e))?;
+                .map_err(|e| format!("Query get_home_stats failed: {}", e))?;
 
-        let mut raw_apps = Vec::new();
-        let mut total_seconds: i64 = 0;
-        let mut cat_map_by_id: HashMap<i64, (String, String, i64)> = HashMap::new();
-        let mut cat_map_by_name: HashMap<String, (i64, String, String, i64, Vec<i64>)> =
-            HashMap::new();
+            let mut raw_apps = Vec::new();
+            let mut total_seconds: i64 = 0;
+            let mut cat_map_by_id: HashMap<i64, (String, String, i64)> = HashMap::new();
+            let mut cat_map_by_name: HashMap<String, (i64, String, String, i64, Vec<i64>)> =
+                HashMap::new();
 
-        for r in rows {
-            let item = r.map_err(|e| format!("Read stat row failed: {}", e))?;
-            total_seconds += item.duration;
-            if norm_device.is_none() {
-                let merge_key = item.category_name.trim().to_lowercase();
+            for r in rows {
+                let item = r.map_err(|e| format!("Read stat row failed: {}", e))?;
+                total_seconds += item.duration;
+                if norm_device.is_none() {
+                    let merge_key = item.category_name.trim().to_lowercase();
+                    cat_map_by_name
+                        .entry(merge_key)
+                        .and_modify(|e| {
+                            e.3 += item.duration;
+                            if !e.4.contains(&item.category_id) {
+                                e.4.push(item.category_id);
+                            }
+                            if item.category_id < e.0 {
+                                e.0 = item.category_id;
+                                e.1 = item.category_name.clone();
+                                e.2 = item.category_color.clone();
+                            }
+                        })
+                        .or_insert_with(|| {
+                            (
+                                item.category_id,
+                                item.category_name.clone(),
+                                item.category_color.clone(),
+                                item.duration,
+                                vec![item.category_id],
+                            )
+                        });
+                } else {
+                    cat_map_by_id
+                        .entry(item.category_id)
+                        .and_modify(|e| e.2 += item.duration)
+                        .or_insert_with(|| {
+                            (
+                                item.category_name.clone(),
+                                item.category_color.clone(),
+                                item.duration,
+                            )
+                        });
+                }
+                raw_apps.push(item);
+            }
+
+            let by_app = raw_apps
+                .into_iter()
+                .map(|r| {
+                    let name = r
+                        .custom_alias
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&r.display_name)
+                        .to_string();
+                    let pct = if total_seconds > 0 {
+                        (r.duration as f64 / total_seconds as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    AppStat {
+                        app_id: r.app_id,
+                        app_key: r.app_key,
+                        name,
+                        display_name: r.display_name,
+                        custom_alias: r.custom_alias,
+                        exe_name: r.exe_name,
+                        icon_base64: r.icon_base64,
+                        category_id: r.category_id,
+                        category_name: r.category_name,
+                        category_color: r.category_color,
+                        duration_seconds: r.duration,
+                        percentage: pct,
+                    }
+                })
+                .collect();
+
+            let mut by_category: Vec<CategoryStat> = if norm_device.is_none() {
                 cat_map_by_name
-                    .entry(merge_key)
-                    .and_modify(|e| {
-                        e.3 += item.duration;
-                        if !e.4.contains(&item.category_id) {
-                            e.4.push(item.category_id);
-                        }
-                        if item.category_id < e.0 {
-                            e.0 = item.category_id;
-                            e.1 = item.category_name.clone();
-                            e.2 = item.category_color.clone();
+                    .into_values()
+                    .map(|(cat_id, name, color, dur, mut merged_ids)| {
+                        merged_ids.sort_unstable();
+                        let pct = if total_seconds > 0 {
+                            (dur as f64 / total_seconds as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        CategoryStat {
+                            category_id: cat_id,
+                            name,
+                            color,
+                            duration_seconds: dur,
+                            percentage: pct,
+                            merged_category_ids: merged_ids,
                         }
                     })
-                    .or_insert_with(|| {
-                        (
-                            item.category_id,
-                            item.category_name.clone(),
-                            item.category_color.clone(),
-                            item.duration,
-                            vec![item.category_id],
-                        )
-                    });
+                    .collect()
             } else {
                 cat_map_by_id
-                    .entry(item.category_id)
-                    .and_modify(|e| e.2 += item.duration)
-                    .or_insert_with(|| {
-                        (
-                            item.category_name.clone(),
-                            item.category_color.clone(),
-                            item.duration,
-                        )
-                    });
-            }
-            raw_apps.push(item);
-        }
-
-        let by_app = raw_apps
-            .into_iter()
-            .map(|r| {
-                let name = r
-                    .custom_alias
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&r.display_name)
-                    .to_string();
-                let pct = if total_seconds > 0 {
-                    (r.duration as f64 / total_seconds as f64) * 100.0
-                } else {
-                    0.0
-                };
-                AppStat {
-                    app_id: r.app_id,
-                    app_key: r.app_key,
-                    name,
-                    display_name: r.display_name,
-                    custom_alias: r.custom_alias,
-                    exe_name: r.exe_name,
-                    icon_base64: r.icon_base64,
-                    category_id: r.category_id,
-                    category_name: r.category_name,
-                    category_color: r.category_color,
-                    duration_seconds: r.duration,
-                    percentage: pct,
-                }
-            })
-            .collect();
-
-        let mut by_category: Vec<CategoryStat> = if norm_device.is_none() {
-            cat_map_by_name
-                .into_values()
-                .map(|(cat_id, name, color, dur, mut merged_ids)| {
-                    merged_ids.sort_unstable();
-                    let pct = if total_seconds > 0 {
-                        (dur as f64 / total_seconds as f64) * 100.0
-                    } else {
-                        0.0
-                    };
-                    CategoryStat {
-                        category_id: cat_id,
-                        name,
-                        color,
-                        duration_seconds: dur,
-                        percentage: pct,
-                        merged_category_ids: merged_ids,
-                    }
-                })
-                .collect()
-        } else {
-            cat_map_by_id
-                .into_iter()
-                .map(|(cat_id, (name, color, dur))| {
-                    let pct = if total_seconds > 0 {
-                        (dur as f64 / total_seconds as f64) * 100.0
-                    } else {
-                        0.0
-                    };
-                    CategoryStat {
-                        category_id: cat_id,
-                        name,
-                        color,
-                        duration_seconds: dur,
-                        percentage: pct,
-                        merged_category_ids: vec![cat_id],
-                    }
-                })
-                .collect()
-        };
-        by_category.sort_by(|a, b| b.duration_seconds.cmp(&a.duration_seconds));
-
-        let mut dev_stmt = inner
-            .conn
-            .prepare(
-                "SELECT s.device_id,
-                        COALESCE(d.name, CASE WHEN s.device_id = 'local' THEN ?4 ELSE s.device_id END) AS device_name,
-                        COALESCE(d.platform, CASE WHEN s.device_id = 'local' THEN 'windows' ELSE 'android' END) AS platform,
-                        SUM(MIN(s.end_ts, ?2) - MAX(s.start_ts, ?1)) AS dur
-                 FROM usage_segments s
-                 JOIN apps a ON a.id = s.app_id
-                 LEFT JOIN devices d ON d.id = s.device_id
-                 WHERE a.is_ignored = 0
-                   AND s.end_ts > ?1
-                   AND s.start_ts < ?2
-                   AND (?3 IS NULL OR s.device_id = ?3)
-                 GROUP BY s.device_id
-                 HAVING dur > 0
-                 ORDER BY dur DESC",
-            )
-            .map_err(|e| format!("Prepare get_home_stats by_device failed: {}", e))?;
-
-        let dev_rows = dev_stmt
-            .query_map(
-                params![start_ts, end_ts, norm_device, LOCAL_DEVICE_NAME],
-                |row| {
-                    let dev_id: String = row.get(0)?;
-                    let dev_name: String = row.get(1)?;
-                    let platform: String = row.get(2)?;
-                    let dur: i64 = row.get(3)?;
-                    let pct = if total_seconds > 0 {
-                        (dur as f64 / total_seconds as f64) * 100.0
-                    } else {
-                        0.0
-                    };
-                    Ok(DeviceDurationStat {
-                        device_id: dev_id,
-                        device_name: dev_name,
-                        platform,
-                        duration_seconds: dur,
-                        percentage: pct,
+                    .into_iter()
+                    .map(|(cat_id, (name, color, dur))| {
+                        let pct = if total_seconds > 0 {
+                            (dur as f64 / total_seconds as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        CategoryStat {
+                            category_id: cat_id,
+                            name,
+                            color,
+                            duration_seconds: dur,
+                            percentage: pct,
+                            merged_category_ids: vec![cat_id],
+                        }
                     })
-                },
-            )
-            .map_err(|e| format!("Query get_home_stats by_device failed: {}", e))?;
+                    .collect()
+            };
+            by_category.sort_by(|a, b| b.duration_seconds.cmp(&a.duration_seconds));
 
-        let mut by_device = Vec::new();
-        for r in dev_rows {
-            by_device.push(r.map_err(|e| format!("Read device stat row failed: {}", e))?);
-        }
+            let mut dev_stmt = conn
+                .prepare(
+                    "SELECT s.device_id,
+                            COALESCE(d.name, CASE WHEN s.device_id = 'local' THEN ?4 ELSE s.device_id END) AS device_name,
+                            COALESCE(d.platform, CASE WHEN s.device_id = 'local' THEN 'windows' ELSE 'android' END) AS platform,
+                            SUM(MIN(s.end_ts, ?2) - MAX(s.start_ts, ?1)) AS dur
+                     FROM usage_segments s
+                     JOIN apps a ON a.id = s.app_id
+                     LEFT JOIN devices d ON d.id = s.device_id
+                     WHERE a.is_ignored = 0
+                       AND s.end_ts > ?1
+                       AND s.start_ts < ?2
+                       AND (?3 IS NULL OR s.device_id = ?3)
+                     GROUP BY s.device_id
+                     HAVING dur > 0
+                     ORDER BY dur DESC",
+                )
+                .map_err(|e| format!("Prepare get_home_stats by_device failed: {}", e))?;
 
-        Ok(HomeStats {
-            start_ts,
-            end_ts,
-            total_seconds,
-            by_category,
-            by_app,
-            by_device,
+            let dev_rows = dev_stmt
+                .query_map(
+                    params![start_ts, end_ts, norm_device, LOCAL_DEVICE_NAME],
+                    |row| {
+                        let dev_id: String = row.get(0)?;
+                        let dev_name: String = row.get(1)?;
+                        let platform: String = row.get(2)?;
+                        let dur: i64 = row.get(3)?;
+                        let pct = if total_seconds > 0 {
+                            (dur as f64 / total_seconds as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        Ok(DeviceDurationStat {
+                            device_id: dev_id,
+                            device_name: dev_name,
+                            platform,
+                            duration_seconds: dur,
+                            percentage: pct,
+                        })
+                    },
+                )
+                .map_err(|e| format!("Query get_home_stats by_device failed: {}", e))?;
+
+            let mut by_device = Vec::new();
+            for r in dev_rows {
+                by_device.push(r.map_err(|e| format!("Read device stat row failed: {}", e))?);
+            }
+
+            Ok(HomeStats {
+                start_ts,
+                end_ts,
+                total_seconds,
+                by_category,
+                by_app,
+                by_device,
+            })
         })
     }
 
@@ -2003,80 +2030,80 @@ impl Database {
             return Ok(Vec::new());
         }
         let norm_device = normalize_device_filter(device_id);
-        let inner = self.inner.lock();
-        let mut stmt = inner
-            .conn
-            .prepare(
-                "SELECT s.id, a.id, a.app_key, a.exe_name, a.display_name, a.custom_alias,
-                        a.icon_base64, c.id, c.name, c.color,
-                        MAX(s.start_ts, ?1) AS c_start,
-                        MIN(s.end_ts, ?2) AS c_end,
-                        s.start_ts,
-                        s.end_ts,
-                        s.is_manual,
-                        s.note,
-                        s.device_id,
-                        COALESCE(d.name, CASE WHEN s.device_id = 'local' THEN ?4 ELSE s.device_id END) AS device_name,
-                        COALESCE(d.platform, CASE WHEN s.device_id = 'local' THEN 'windows' ELSE 'android' END) AS platform
-                 FROM usage_segments s
-                 JOIN apps a ON a.id = s.app_id
-                 JOIN categories c ON c.id = a.category_id
-                 LEFT JOIN devices d ON d.id = s.device_id
-                 WHERE a.is_ignored = 0
-                   AND s.end_ts > ?1
-                   AND s.start_ts < ?2
-                   AND (?3 IS NULL OR s.device_id = ?3)
-                 ORDER BY c_start ASC, s.id ASC",
-            )
-            .map_err(|e| format!("Prepare get_timeline_segments failed: {}", e))?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT s.id, a.id, a.app_key, a.exe_name, a.display_name, a.custom_alias,
+                            a.icon_base64, c.id, c.name, c.color,
+                            MAX(s.start_ts, ?1) AS c_start,
+                            MIN(s.end_ts, ?2) AS c_end,
+                            s.start_ts,
+                            s.end_ts,
+                            s.is_manual,
+                            s.note,
+                            s.device_id,
+                            COALESCE(d.name, CASE WHEN s.device_id = 'local' THEN ?4 ELSE s.device_id END) AS device_name,
+                            COALESCE(d.platform, CASE WHEN s.device_id = 'local' THEN 'windows' ELSE 'android' END) AS platform
+                     FROM usage_segments s
+                     JOIN apps a ON a.id = s.app_id
+                     JOIN categories c ON c.id = a.category_id
+                     LEFT JOIN devices d ON d.id = s.device_id
+                     WHERE a.is_ignored = 0
+                       AND s.end_ts > ?1
+                       AND s.start_ts < ?2
+                       AND (?3 IS NULL OR s.device_id = ?3)
+                     ORDER BY c_start ASC, s.id ASC",
+                )
+                .map_err(|e| format!("Prepare get_timeline_segments failed: {}", e))?;
 
-        let rows = stmt
-            .query_map(
-                params![day_start_ts, day_end_ts, norm_device, LOCAL_DEVICE_NAME],
-                |row| {
-                    let display_name: String = row.get(4)?;
-                    let custom_alias: Option<String> = row.get(5)?;
-                    let app_name = custom_alias
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&display_name)
-                        .to_string();
-                    let c_start: i64 = row.get(10)?;
-                    let c_end: i64 = row.get(11)?;
-                    Ok(TimelineSegment {
-                        id: row.get(0)?,
-                        app_id: row.get(1)?,
-                        app_key: row.get(2)?,
-                        exe_name: row.get(3)?,
-                        app_name,
-                        icon_base64: row.get(6)?,
-                        category_id: row.get(7)?,
-                        category_name: row.get(8)?,
-                        category_color: row.get(9)?,
-                        start_ts: c_start,
-                        end_ts: c_end,
-                        raw_start_ts: row.get(12)?,
-                        raw_end_ts: row.get(13)?,
-                        duration_seconds: (c_end - c_start).max(0),
-                        is_manual: row.get::<_, i64>(14)? != 0,
-                        note: row.get(15)?,
-                        device_id: row.get(16)?,
-                        device_name: row.get(17)?,
-                        platform: row.get(18)?,
-                    })
-                },
-            )
-            .map_err(|e| format!("Query timeline failed: {}", e))?;
+            let rows = stmt
+                .query_map(
+                    params![day_start_ts, day_end_ts, norm_device, LOCAL_DEVICE_NAME],
+                    |row| {
+                        let display_name: String = row.get(4)?;
+                        let custom_alias: Option<String> = row.get(5)?;
+                        let app_name = custom_alias
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&display_name)
+                            .to_string();
+                        let c_start: i64 = row.get(10)?;
+                        let c_end: i64 = row.get(11)?;
+                        Ok(TimelineSegment {
+                            id: row.get(0)?,
+                            app_id: row.get(1)?,
+                            app_key: row.get(2)?,
+                            exe_name: row.get(3)?,
+                            app_name,
+                            icon_base64: row.get(6)?,
+                            category_id: row.get(7)?,
+                            category_name: row.get(8)?,
+                            category_color: row.get(9)?,
+                            start_ts: c_start,
+                            end_ts: c_end,
+                            raw_start_ts: row.get(12)?,
+                            raw_end_ts: row.get(13)?,
+                            duration_seconds: (c_end - c_start).max(0),
+                            is_manual: row.get::<_, i64>(14)? != 0,
+                            note: row.get(15)?,
+                            device_id: row.get(16)?,
+                            device_name: row.get(17)?,
+                            platform: row.get(18)?,
+                        })
+                    },
+                )
+                .map_err(|e| format!("Query timeline failed: {}", e))?;
 
-        let mut list = Vec::new();
-        for r in rows {
-            let seg = r.map_err(|e| format!("Read timeline row failed: {}", e))?;
-            if seg.duration_seconds > 0 {
-                list.push(seg);
+            let mut list = Vec::new();
+            for r in rows {
+                let seg = r.map_err(|e| format!("Read timeline row failed: {}", e))?;
+                if seg.duration_seconds > 0 {
+                    list.push(seg);
+                }
             }
-        }
-        Ok(list)
+            Ok(list)
+        })
     }
 
     /// Lightweight segment query for plugins (excludes iconBase64 and ignored apps).
@@ -2109,59 +2136,59 @@ impl Database {
         };
         let norm_device = normalize_device_filter(device_id);
 
-        let inner = self.inner.lock();
-        let mut stmt = inner
-            .conn
-            .prepare(
-                "SELECT s.id, s.app_id, s.start_ts, s.end_ts, s.is_manual, s.device_id
-                 FROM usage_segments s
-                 JOIN apps a ON a.id = s.app_id
-                 WHERE a.is_ignored = 0
-                   AND (?1 IS NULL OR s.end_ts > ?1)
-                   AND (?2 IS NULL OR s.start_ts < ?2)
-                   AND (?3 IS NULL OR s.device_id = ?3)
-                 ORDER BY s.start_ts ASC, s.id ASC",
-            )
-            .map_err(|e| format!("Prepare query_segments_lightweight failed: {}", e))?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT s.id, s.app_id, s.start_ts, s.end_ts, s.is_manual, s.device_id
+                     FROM usage_segments s
+                     JOIN apps a ON a.id = s.app_id
+                     WHERE a.is_ignored = 0
+                       AND (?1 IS NULL OR s.end_ts > ?1)
+                       AND (?2 IS NULL OR s.start_ts < ?2)
+                       AND (?3 IS NULL OR s.device_id = ?3)
+                     ORDER BY s.start_ts ASC, s.id ASC",
+                )
+                .map_err(|e| format!("Prepare query_segments_lightweight failed: {}", e))?;
 
-        let rows = stmt
-            .query_map(params![start_ts, end_ts, norm_device], |row| {
-                let id: i64 = row.get(0)?;
-                let app_id: i64 = row.get(1)?;
-                let raw_start: i64 = row.get(2)?;
-                let raw_end: i64 = row.get(3)?;
-                let is_manual = row.get::<_, i64>(4)? != 0;
-                let row_device_id: String = row.get(5)?;
-                Ok((id, app_id, raw_start, raw_end, is_manual, row_device_id))
-            })
-            .map_err(|e| format!("Query lightweight segments failed: {}", e))?;
+            let rows = stmt
+                .query_map(params![start_ts, end_ts, norm_device], |row| {
+                    let id: i64 = row.get(0)?;
+                    let app_id: i64 = row.get(1)?;
+                    let raw_start: i64 = row.get(2)?;
+                    let raw_end: i64 = row.get(3)?;
+                    let is_manual = row.get::<_, i64>(4)? != 0;
+                    let row_device_id: String = row.get(5)?;
+                    Ok((id, app_id, raw_start, raw_end, is_manual, row_device_id))
+                })
+                .map_err(|e| format!("Query lightweight segments failed: {}", e))?;
 
-        let mut list = Vec::new();
-        for r in rows {
-            let (id, app_id, raw_start, raw_end, is_manual, row_device_id) =
-                r.map_err(|e| format!("Read lightweight segment row failed: {}", e))?;
-            if let Some(ref allowed) = app_filter {
-                if !allowed.contains(&app_id) {
+            let mut list = Vec::new();
+            for r in rows {
+                let (id, app_id, raw_start, raw_end, is_manual, row_device_id) =
+                    r.map_err(|e| format!("Read lightweight segment row failed: {}", e))?;
+                if let Some(ref allowed) = app_filter {
+                    if !allowed.contains(&app_id) {
+                        continue;
+                    }
+                }
+                let clipped_start = start_ts.map_or(raw_start, |s| raw_start.max(s));
+                let clipped_end = end_ts.map_or(raw_end, |e| raw_end.min(e));
+                let duration_seconds = clipped_end - clipped_start;
+                if duration_seconds <= 0 {
                     continue;
                 }
+                list.push(PluginSegment {
+                    id,
+                    app_id,
+                    start_ts: clipped_start,
+                    end_ts: clipped_end,
+                    duration_seconds,
+                    is_manual,
+                    device_id: row_device_id,
+                });
             }
-            let clipped_start = start_ts.map_or(raw_start, |s| raw_start.max(s));
-            let clipped_end = end_ts.map_or(raw_end, |e| raw_end.min(e));
-            let duration_seconds = clipped_end - clipped_start;
-            if duration_seconds <= 0 {
-                continue;
-            }
-            list.push(PluginSegment {
-                id,
-                app_id,
-                start_ts: clipped_start,
-                end_ts: clipped_end,
-                duration_seconds,
-                is_manual,
-                device_id: row_device_id,
-            });
-        }
-        Ok(list)
+            Ok(list)
+        })
     }
 
     // ==================== Delete / Trim Time Range ====================
@@ -2185,9 +2212,9 @@ impl Database {
         if del_end <= del_start {
             return Err("结束时间必须晚于开始时间".to_string());
         }
-        let inner = self.inner.lock();
-        let rows =
-            fetch_overlapping_segments(&inner.conn, del_start, del_end, app_ids, device_id)?;
+        let rows = self.with_read_conn(|conn| {
+            fetch_overlapping_segments(conn, del_start, del_end, app_ids, device_id)
+        })?;
 
         let mut deleted_segments = 0i64;
         let mut trimmed_segments = 0i64;
@@ -2507,9 +2534,9 @@ impl Database {
         exclude_segment_id: Option<i64>,
     ) -> Result<ManualSegmentPreview, String> {
         validate_manual_range(start_ts, end_ts)?;
-        let inner = self.inner.lock();
-        let rows =
-            fetch_visible_overlapping_segments(&inner.conn, start_ts, end_ts, exclude_segment_id)?;
+        let rows = self.with_read_conn(|conn| {
+            fetch_visible_overlapping_segments(conn, start_ts, end_ts, exclude_segment_id)
+        })?;
         let (_gaps, preview) = compute_gaps_and_stats(start_ts, end_ts, &rows);
         Ok(preview)
     }
@@ -2743,21 +2770,24 @@ impl Database {
     // ==================== Export & Migration ====================
 
     pub fn export_sqlite_backup(&self, dest_path: &Path) -> Result<(), String> {
-        let inner = self.inner.lock();
-        ensure_not_live_db_path(&inner.data_dir, dest_path)?;
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create destination directory: {}", e))?;
-        }
-        let mut dst = Connection::open(dest_path)
-            .map_err(|e| format!("Failed to open backup destination {:?}: {}", dest_path, e))?;
-        {
-            let backup = Backup::new(&inner.conn, &mut dst)
-                .map_err(|e| format!("Failed to initialize SQLite backup: {}", e))?;
-            backup
-                .run_to_completion(100, Duration::from_millis(10), None)
-                .map_err(|e| format!("SQLite backup failed: {}", e))?;
-        }
+        let dst = {
+            let inner = self.inner.lock();
+            ensure_not_live_db_path(&inner.data_dir, dest_path)?;
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create destination directory: {}", e))?;
+            }
+            let mut dst = Connection::open(dest_path)
+                .map_err(|e| format!("Failed to open backup destination {:?}: {}", dest_path, e))?;
+            {
+                let backup = Backup::new(&inner.conn, &mut dst)
+                    .map_err(|e| format!("Failed to initialize SQLite backup: {}", e))?;
+                backup
+                    .run_to_completion(100, Duration::from_millis(10), None)
+                    .map_err(|e| format!("SQLite backup failed: {}", e))?;
+            }
+            dst
+        };
         let check: String = dst
             .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
             .map_err(|e| format!("Backup integrity check failed: {}", e))?;
@@ -2773,8 +2803,8 @@ impl Database {
         start_ts: Option<i64>,
         end_ts: Option<i64>,
     ) -> Result<usize, String> {
-        let inner = self.inner.lock();
-        ensure_not_live_db_path(&inner.data_dir, dest_path)?;
+        let data_dir = self.data_dir();
+        ensure_not_live_db_path(&data_dir, dest_path)?;
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create CSV directory: {}", e))?;
@@ -2799,79 +2829,80 @@ impl Database {
         }
         sql.push_str(" ORDER BY s.start_ts ASC");
 
-        let mut stmt = inner
-            .conn
-            .prepare(&sql)
-            .map_err(|e| format!("Prepare export_csv failed: {}", e))?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| format!("Prepare export_csv failed: {}", e))?;
 
-        let mut file = fs::File::create(dest_path)
-            .map_err(|e| format!("Create CSV file failed: {}", e))?;
-        // Write UTF-8 BOM for Microsoft Excel compatibility
-        use std::io::Write;
-        file.write_all(&[0xEF, 0xBB, 0xBF])
-            .map_err(|e| format!("Write UTF-8 BOM failed: {}", e))?;
+            let mut file = fs::File::create(dest_path)
+                .map_err(|e| format!("Create CSV file failed: {}", e))?;
+            // Write UTF-8 BOM for Microsoft Excel compatibility
+            use std::io::Write;
+            file.write_all(&[0xEF, 0xBB, 0xBF])
+                .map_err(|e| format!("Write UTF-8 BOM failed: {}", e))?;
 
-        let mut wtr = csv::Writer::from_writer(file);
-        wtr.write_record([
-            "开始时间",
-            "结束时间",
-            "时长(秒)",
-            "应用名称",
-            "可执行文件",
-            "分类",
-            "来源",
-            "设备",
-            "备注",
-        ])
-        .map_err(|e| format!("Write CSV header failed: {}", e))?;
-
-        let mut count = 0usize;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| format!("Query CSV rows failed: {}", e))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| format!("Read CSV row failed: {}", e))?
-        {
-            let raw_start: i64 = row.get(0).map_err(|e| e.to_string())?;
-            let raw_end: i64 = row.get(1).map_err(|e| e.to_string())?;
-            let s = start_ts.map_or(raw_start, |st| raw_start.max(st));
-            let e = end_ts.map_or(raw_end, |et| raw_end.min(et));
-            if e <= s {
-                continue;
-            }
-            let display_name: String = row.get(2).map_err(|e| e.to_string())?;
-            let alias: Option<String> = row.get(3).map_err(|e| e.to_string())?;
-            let exe_name: String = row.get(4).map_err(|e| e.to_string())?;
-            let category_name: String = row.get(5).map_err(|e| e.to_string())?;
-            let is_manual: i64 = row.get(6).map_err(|e| e.to_string())?;
-            let note: Option<String> = row.get(7).map_err(|e| e.to_string())?;
-            let device_name: String = row.get(8).map_err(|e| e.to_string())?;
-            let app_name = alias
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .unwrap_or(&display_name);
-            let source_label = if is_manual != 0 { "手动" } else { "自动" };
-
-            let start_str = format_local_ts(s);
-            let end_str = format_local_ts(e);
+            let mut wtr = csv::Writer::from_writer(file);
             wtr.write_record([
-                start_str.as_str(),
-                end_str.as_str(),
-                &(e - s).to_string(),
-                app_name,
-                exe_name.as_str(),
-                category_name.as_str(),
-                source_label,
-                device_name.as_str(),
-                note.as_deref().unwrap_or(""),
+                "开始时间",
+                "结束时间",
+                "时长(秒)",
+                "应用名称",
+                "可执行文件",
+                "分类",
+                "来源",
+                "设备",
+                "备注",
             ])
-            .map_err(|err| format!("Write CSV record failed: {}", err))?;
-            count += 1;
-        }
-        wtr.flush().map_err(|e| format!("Flush CSV failed: {}", e))?;
-        Ok(count)
+            .map_err(|e| format!("Write CSV header failed: {}", e))?;
+
+            let mut count = 0usize;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| format!("Query CSV rows failed: {}", e))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| format!("Read CSV row failed: {}", e))?
+            {
+                let raw_start: i64 = row.get(0).map_err(|e| e.to_string())?;
+                let raw_end: i64 = row.get(1).map_err(|e| e.to_string())?;
+                let s = start_ts.map_or(raw_start, |st| raw_start.max(st));
+                let e = end_ts.map_or(raw_end, |et| raw_end.min(et));
+                if e <= s {
+                    continue;
+                }
+                let display_name: String = row.get(2).map_err(|e| e.to_string())?;
+                let alias: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+                let exe_name: String = row.get(4).map_err(|e| e.to_string())?;
+                let category_name: String = row.get(5).map_err(|e| e.to_string())?;
+                let is_manual: i64 = row.get(6).map_err(|e| e.to_string())?;
+                let note: Option<String> = row.get(7).map_err(|e| e.to_string())?;
+                let device_name: String = row.get(8).map_err(|e| e.to_string())?;
+                let app_name = alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(&display_name);
+                let source_label = if is_manual != 0 { "手动" } else { "自动" };
+
+                let start_str = format_local_ts(s);
+                let end_str = format_local_ts(e);
+                wtr.write_record([
+                    start_str.as_str(),
+                    end_str.as_str(),
+                    &(e - s).to_string(),
+                    app_name,
+                    exe_name.as_str(),
+                    category_name.as_str(),
+                    source_label,
+                    device_name.as_str(),
+                    note.as_deref().unwrap_or(""),
+                ])
+                .map_err(|err| format!("Write CSV record failed: {}", err))?;
+                count += 1;
+            }
+            wtr.flush().map_err(|e| format!("Flush CSV failed: {}", e))?;
+            Ok(count)
+        })
     }
 
     pub fn preview_patina_import(
@@ -2929,11 +2960,11 @@ impl Database {
         mode: MigrateMode,
         bootstrap_default_dir: Option<&Path>,
     ) -> Result<String, String> {
-        let mut inner = self.inner.lock();
-        let cur_norm = normalize_path_cmp(&inner.data_dir);
+        let initial_dir = self.data_dir();
+        let cur_norm = normalize_path_cmp(&initial_dir);
         let dst_norm = normalize_path_cmp(&target_dir);
         if cur_norm == dst_norm {
-            return Ok(inner.data_dir.to_string_lossy().to_string());
+            return Ok(initial_dir.to_string_lossy().to_string());
         }
         if dst_norm.starts_with(&format!("{}\\", cur_norm))
             || dst_norm.starts_with(&format!("{}/", cur_norm))
@@ -2941,14 +2972,38 @@ impl Database {
             return Err("目标目录不能位于当前数据目录内部".to_string());
         }
 
+        let target_db_path = target_dir.join(DB_FILENAME);
+        let is_load_existing = matches!(mode, MigrateMode::LoadExisting);
+
+        // Pre-validate existing target database outside the main writer lock
+        let prechecked_conn = if is_load_existing {
+            if !target_db_path.exists() {
+                return Err("目标目录不存在 timetrace.db 文件".to_string());
+            }
+            let conn = open_connection(&target_db_path)?;
+            let check: String = conn
+                .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+                .map_err(|e| format!("目标数据库完整性校验失败: {}", e))?;
+            if check != "ok" {
+                return Err(format!("目标数据库已损坏或格式无效: {}", check));
+            }
+            Some(conn)
+        } else {
+            None
+        };
+
+        let mut inner = self.inner.lock();
+        let cur_norm = normalize_path_cmp(&inner.data_dir);
+        if cur_norm == dst_norm {
+            return Ok(inner.data_dir.to_string_lossy().to_string());
+        }
+
         fs::create_dir_all(&target_dir)
             .map_err(|e| format!("无法创建目标目录 {:?}: {}", target_dir, e))?;
-        let target_db_path = target_dir.join(DB_FILENAME);
 
         // Flush WAL before migration
         let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 
-        let is_load_existing = matches!(mode, MigrateMode::LoadExisting);
         match mode {
             MigrateMode::Move => {
                 if target_db_path.exists() {
@@ -3003,20 +3058,23 @@ impl Database {
                 )?;
             }
             MigrateMode::LoadExisting => {
-                if !target_db_path.exists() {
-                    return Err("目标目录不存在 timetrace.db 文件".to_string());
-                }
+                // Already verified above outside the writer lock
             }
         }
 
         // Open and verify target database integrity
-        let new_conn = open_connection(&target_db_path)?;
-        let check: String = new_conn
-            .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
-            .map_err(|e| format!("目标数据库完整性校验失败: {}", e))?;
-        if check != "ok" {
-            return Err(format!("目标数据库已损坏或格式无效: {}", check));
-        }
+        let new_conn = if let Some(conn) = prechecked_conn {
+            conn
+        } else {
+            let conn = open_connection(&target_db_path)?;
+            let check: String = conn
+                .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+                .map_err(|e| format!("目标数据库完整性校验失败: {}", e))?;
+            if check != "ok" {
+                return Err(format!("目标数据库已损坏或格式无效: {}", check));
+            }
+            conn
+        };
         if is_load_existing {
             maybe_backup_before_schema_init(&new_conn, &target_dir, env!("CARGO_PKG_VERSION"));
         }
@@ -3029,6 +3087,10 @@ impl Database {
         } else {
             bootstrap::save_data_dir(&target_dir)?;
         }
+
+        // Reset read_conn and update data_dir under strict lock order (inner -> read_conn -> data_dir)
+        *self.read_conn.lock() = None;
+        *self.data_dir.write() = target_dir.clone();
 
         inner.conn = new_conn;
         inner.data_dir = target_dir.clone();
@@ -3070,43 +3132,43 @@ impl Database {
     }
 
     pub fn list_devices(&self) -> Result<Vec<DeviceInfo>, String> {
-        let inner = self.inner.lock();
-        let mut stmt = inner
-            .conn
-            .prepare(
-                "SELECT d.id, d.name, d.platform, d.model, d.last_sync_ts, d.created_at,
-                        COALESCE((
-                            SELECT SUM(MAX(0, s.end_ts - s.start_ts))
-                            FROM usage_segments s
-                            JOIN apps a ON a.id = s.app_id
-                            WHERE s.device_id = d.id AND a.is_ignored = 0
-                        ), 0) AS total_seconds
-                 FROM devices d
-                 ORDER BY CASE WHEN d.id = 'local' THEN 0 ELSE 1 END,
-                          COALESCE(d.last_sync_ts, d.created_at) DESC,
-                          d.name ASC",
-            )
-            .map_err(|e| format!("Prepare list_devices failed: {}", e))?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT d.id, d.name, d.platform, d.model, d.last_sync_ts, d.created_at,
+                            COALESCE((
+                                SELECT SUM(MAX(0, s.end_ts - s.start_ts))
+                                FROM usage_segments s
+                                JOIN apps a ON a.id = s.app_id
+                                WHERE s.device_id = d.id AND a.is_ignored = 0
+                            ), 0) AS total_seconds
+                     FROM devices d
+                     ORDER BY CASE WHEN d.id = 'local' THEN 0 ELSE 1 END,
+                              COALESCE(d.last_sync_ts, d.created_at) DESC,
+                              d.name ASC",
+                )
+                .map_err(|e| format!("Prepare list_devices failed: {}", e))?;
 
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(DeviceInfo {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    platform: row.get(2)?,
-                    model: row.get(3)?,
-                    last_sync_ts: row.get(4)?,
-                    created_at: row.get(5)?,
-                    total_seconds: row.get(6)?,
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(DeviceInfo {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        platform: row.get(2)?,
+                        model: row.get(3)?,
+                        last_sync_ts: row.get(4)?,
+                        created_at: row.get(5)?,
+                        total_seconds: row.get(6)?,
+                    })
                 })
-            })
-            .map_err(|e| format!("Query devices failed: {}", e))?;
+                .map_err(|e| format!("Query devices failed: {}", e))?;
 
-        let mut list = Vec::new();
-        for r in rows {
-            list.push(r.map_err(|e| format!("Read device row failed: {}", e))?);
-        }
-        Ok(list)
+            let mut list = Vec::new();
+            for r in rows {
+                list.push(r.map_err(|e| format!("Read device row failed: {}", e))?);
+            }
+            Ok(list)
+        })
     }
 
     pub fn rename_device(&self, device_id: &str, name: &str) -> Result<(), String> {
@@ -3255,6 +3317,24 @@ impl Database {
         &self,
         payload: &SyncPayload,
     ) -> Result<SyncImportResult, String> {
+        let (result, _superseded) = self.import_device_sync_payload_inner(payload, true)?;
+        Ok(result)
+    }
+
+    /// Import a sync payload and return superseded cover hashes so callers (e.g. LAN HTTP server)
+    /// can schedule cover deduplication asynchronously without blocking the response.
+    pub fn import_device_sync_payload_deferred_dedup(
+        &self,
+        payload: &SyncPayload,
+    ) -> Result<(SyncImportResult, HashSet<String>), String> {
+        self.import_device_sync_payload_inner(payload, false)
+    }
+
+    fn import_device_sync_payload_inner(
+        &self,
+        payload: &SyncPayload,
+        run_sync_dedup: bool,
+    ) -> Result<(SyncImportResult, HashSet<String>), String> {
         if payload.protocol_version != 1 {
             return Err(format!(
                 "不支持的同步协议版本: {}（当前仅支持 v1）",
@@ -3622,21 +3702,26 @@ impl Database {
         let _ = inner.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         drop(inner);
 
-        // Automatically unify duplicate covers across PC/phone and remove orphaned/superseded files.
-        let _ = self.deduplicate_media_covers_internal(&[], &superseded_covers);
+        // Automatically unify duplicate covers only when new covers arrived or were superseded.
+        if run_sync_dedup && (saved_covers > 0 || !superseded_covers.is_empty()) {
+            let _ = self.deduplicate_media_covers_internal(&[], &superseded_covers);
+        }
 
-        Ok(SyncImportResult {
-            device_id,
-            device_name: effective_device_name,
-            upserted_apps,
-            inserted_usage_segments,
-            skipped_duplicate_usage_segments,
-            inserted_media_plays,
-            skipped_duplicate_media_plays,
-            inserted_audio_segments,
-            saved_covers,
-            synced_at_ts: now_ts,
-        })
+        Ok((
+            SyncImportResult {
+                device_id,
+                device_name: effective_device_name,
+                upserted_apps,
+                inserted_usage_segments,
+                skipped_duplicate_usage_segments,
+                inserted_media_plays,
+                skipped_duplicate_media_plays,
+                inserted_audio_segments,
+                saved_covers,
+                synced_at_ts: now_ts,
+            },
+            superseded_covers,
+        ))
     }
 
     pub fn import_offline_sync_file(&self, file_path: &Path) -> Result<SyncImportResult, String> {
@@ -3657,70 +3742,68 @@ impl Database {
         if key.is_empty() {
             return Ok(None);
         }
-        let inner = self.inner.lock();
-        inner
-            .conn
-            .query_row(
+        self.with_read_conn(|conn| {
+            conn.query_row(
                 "SELECT id FROM apps WHERE app_key = ?1",
                 params![key],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| format!("Query app id by key failed: {}", e))
+        })
     }
 
     pub fn get_sync_categories_snapshot(&self) -> Result<SyncCategoriesSnapshot, String> {
-        let inner = self.inner.lock();
-        let mut cat_stmt = inner
-            .conn
-            .prepare(
-                "SELECT id, name, color, is_system, sort_order
-                 FROM categories
-                 WHERE platform = 'android'
-                 ORDER BY is_system ASC, sort_order ASC, id ASC",
-            )
-            .map_err(|e| format!("Prepare sync categories query failed: {}", e))?;
-        let categories = cat_stmt
-            .query_map([], |row| {
-                Ok(SyncCategoryItem {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    color: row.get(2)?,
-                    is_system: row.get::<_, i64>(3)? != 0,
-                    sort_order: row.get(4)?,
+        self.with_read_conn(|conn| {
+            let mut cat_stmt = conn
+                .prepare(
+                    "SELECT id, name, color, is_system, sort_order
+                     FROM categories
+                     WHERE platform = 'android'
+                     ORDER BY is_system ASC, sort_order ASC, id ASC",
+                )
+                .map_err(|e| format!("Prepare sync categories query failed: {}", e))?;
+            let categories = cat_stmt
+                .query_map([], |row| {
+                    Ok(SyncCategoryItem {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        color: row.get(2)?,
+                        is_system: row.get::<_, i64>(3)? != 0,
+                        sort_order: row.get(4)?,
+                    })
                 })
-            })
-            .map_err(|e| format!("Query sync categories failed: {}", e))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Collect sync categories failed: {}", e))?;
-        drop(cat_stmt);
+                .map_err(|e| format!("Query sync categories failed: {}", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Collect sync categories failed: {}", e))?;
+            drop(cat_stmt);
 
-        let mut app_stmt = inner
-            .conn
-            .prepare(
-                "SELECT a.app_key, a.category_id, c.name
-                 FROM apps a
-                 JOIN categories c ON c.id = a.category_id
-                 WHERE a.platform = 'android'
-                 ORDER BY a.app_key ASC",
-            )
-            .map_err(|e| format!("Prepare sync app categories query failed: {}", e))?;
-        let app_categories = app_stmt
-            .query_map([], |row| {
-                Ok(SyncAppCategoryBinding {
-                    app_key: row.get(0)?,
-                    category_id: row.get(1)?,
-                    category_name: row.get(2)?,
+            let mut app_stmt = conn
+                .prepare(
+                    "SELECT a.app_key, a.category_id, c.name
+                     FROM apps a
+                     JOIN categories c ON c.id = a.category_id
+                     WHERE a.platform = 'android'
+                     ORDER BY a.app_key ASC",
+                )
+                .map_err(|e| format!("Prepare sync app categories query failed: {}", e))?;
+            let app_categories = app_stmt
+                .query_map([], |row| {
+                    Ok(SyncAppCategoryBinding {
+                        app_key: row.get(0)?,
+                        category_id: row.get(1)?,
+                        category_name: row.get(2)?,
+                    })
                 })
-            })
-            .map_err(|e| format!("Query sync app categories failed: {}", e))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Collect sync app categories failed: {}", e))?;
-        drop(app_stmt);
+                .map_err(|e| format!("Query sync app categories failed: {}", e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Collect sync app categories failed: {}", e))?;
+            drop(app_stmt);
 
-        Ok(SyncCategoriesSnapshot {
-            categories,
-            app_categories,
+            Ok(SyncCategoriesSnapshot {
+                categories,
+                app_categories,
+            })
         })
     }
 
@@ -3744,6 +3827,14 @@ impl Database {
     ) -> Result<(usize, usize, u64), String> {
         let empty = HashSet::new();
         self.deduplicate_media_covers_internal(protected_covers, &empty)
+    }
+
+    pub fn deduplicate_media_covers_with_unlinked(
+        &self,
+        protected_covers: &[String],
+        extra_unlinked: &HashSet<String>,
+    ) -> Result<(usize, usize, u64), String> {
+        self.deduplicate_media_covers_internal(protected_covers, extra_unlinked)
     }
 
     fn deduplicate_media_covers_internal(
@@ -4016,6 +4107,17 @@ fn open_connection(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+fn open_read_connection(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("Failed to open read-only SQLite database {:?}: {}", path, e))?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA busy_timeout = 5000;",
+    )
+    .map_err(|e| format!("Failed to configure read-only SQLite PRAGMAs: {}", e))?;
+    Ok(conn)
+}
+
 fn init_schema(conn: &Connection) -> Result<(i64, i64), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS categories (
@@ -4079,6 +4181,15 @@ fn init_schema(conn: &Connection) -> Result<(i64, i64), String> {
 
         CREATE INDEX IF NOT EXISTS idx_media_plays_time ON media_plays(start_ts, end_ts);
         CREATE INDEX IF NOT EXISTS idx_media_plays_app_time ON media_plays(app_id, start_ts, end_ts);
+        CREATE INDEX IF NOT EXISTS idx_media_plays_album_artist_norm
+            ON media_plays(LOWER(TRIM(album)), LOWER(TRIM(artist)))
+            WHERE cover_hash IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_media_plays_title_artist_norm
+            ON media_plays(LOWER(TRIM(title)), LOWER(TRIM(artist)))
+            WHERE cover_hash IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_media_plays_cover_hash
+            ON media_plays(cover_hash)
+            WHERE cover_hash IS NOT NULL;
 
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -4955,13 +5066,24 @@ fn resolve_unique_backup_path(backups_dir: &Path, base_stem: &str) -> (String, P
     (name, p)
 }
 
-fn create_backup_from_conn(
+struct PendingBackupFile {
+    file_name: String,
+    final_path: PathBuf,
+    tmp_path: PathBuf,
+    tmp_wal: PathBuf,
+    tmp_shm: PathBuf,
+    kind: BackupKind,
+    now_ts: i64,
+    version_tag: Option<String>,
+}
+
+fn copy_backup_to_tmp(
     src: &Connection,
     data_dir: &Path,
     kind: BackupKind,
     version_pair: Option<(&str, &str)>,
     now_ts: i64,
-) -> Result<BackupFileInfo, String> {
+) -> Result<PendingBackupFile, String> {
     let backups_dir = data_dir.join(BACKUPS_DIR_NAME);
     fs::create_dir_all(&backups_dir)
         .map_err(|e| format!("无法创建备份目录 {:?}: {}", backups_dir, e))?;
@@ -4991,48 +5113,82 @@ fn create_backup_from_conn(
     let _ = fs::remove_file(&tmp_wal);
     let _ = fs::remove_file(&tmp_shm);
 
-    let write_res = (|| -> Result<(), String> {
+    let copy_res = (|| -> Result<(), String> {
         let mut dst = Connection::open(&tmp_path)
             .map_err(|e| format!("无法打开临时备份文件 {:?}: {}", tmp_path, e))?;
-        {
-            let backup = Backup::new(src, &mut dst)
-                .map_err(|e| format!("初始化 SQLite 备份失败: {}", e))?;
-            backup
-                .run_to_completion(100, Duration::from_millis(10), None)
-                .map_err(|e| format!("写入 SQLite 备份失败: {}", e))?;
-        }
+        let backup = Backup::new(src, &mut dst)
+            .map_err(|e| format!("初始化 SQLite 备份失败: {}", e))?;
+        backup
+            .run_to_completion(100, Duration::from_millis(10), None)
+            .map_err(|e| format!("写入 SQLite 备份失败: {}", e))?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(&tmp_wal);
+        let _ = fs::remove_file(&tmp_shm);
+        return Err(err);
+    }
+
+    Ok(PendingBackupFile {
+        file_name,
+        final_path,
+        tmp_path,
+        tmp_wal,
+        tmp_shm,
+        kind,
+        now_ts,
+        version_tag,
+    })
+}
+
+fn verify_and_finalize_backup(pending: PendingBackupFile) -> Result<BackupFileInfo, String> {
+    let check_res = (|| -> Result<(), String> {
+        let dst = Connection::open(&pending.tmp_path)
+            .map_err(|e| format!("无法打开临时备份文件 {:?}: {}", pending.tmp_path, e))?;
         let check: String = dst
             .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
             .map_err(|e| format!("备份完整性校验失败: {}", e))?;
         if check != "ok" {
             return Err(format!("备份文件完整性校验失败: {}", check));
         }
-        drop(dst);
         Ok(())
     })();
 
-    let _ = fs::remove_file(&tmp_wal);
-    let _ = fs::remove_file(&tmp_shm);
+    let _ = fs::remove_file(&pending.tmp_wal);
+    let _ = fs::remove_file(&pending.tmp_shm);
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = check_res {
+        let _ = fs::remove_file(&pending.tmp_path);
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, &final_path) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = fs::rename(&pending.tmp_path, &pending.final_path) {
+        let _ = fs::remove_file(&pending.tmp_path);
         return Err(format!("保存备份文件失败: {}", err));
     }
 
-    let size_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    let size_bytes = fs::metadata(&pending.final_path).map(|m| m.len()).unwrap_or(0);
     Ok(BackupFileInfo {
-        file_name,
-        file_path: final_path.to_string_lossy().to_string(),
-        kind,
-        created_ts: now_ts,
+        file_name: pending.file_name,
+        file_path: pending.final_path.to_string_lossy().to_string(),
+        kind: pending.kind,
+        created_ts: pending.now_ts,
         size_bytes,
-        version_tag,
+        version_tag: pending.version_tag,
     })
+}
+
+fn create_backup_from_conn(
+    src: &Connection,
+    data_dir: &Path,
+    kind: BackupKind,
+    version_pair: Option<(&str, &str)>,
+    now_ts: i64,
+) -> Result<BackupFileInfo, String> {
+    let pending = copy_backup_to_tmp(src, data_dir, kind, version_pair, now_ts)?;
+    verify_and_finalize_backup(pending)
 }
 
 fn maybe_backup_before_schema_init(conn: &Connection, data_dir: &Path, current_version: &str) {

@@ -28,15 +28,21 @@ class SyncClient(
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun ping(host: String, port: Int, token: String): Result<PingResponse> =
+    suspend fun ping(
+        host: String,
+        port: Int,
+        token: String,
+        fast: Boolean = false
+    ): Result<PingResponse> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val client = if (fast) fastHttpClient else httpClient
                 val req = Request.Builder()
                     .url(buildUrl(host, port, "/api/v1/ping"))
                     .header("Authorization", "Bearer ${token.trim()}")
                     .get()
                     .build()
-                httpClient.newCall(req).execute().use { resp ->
+                client.newCall(req).execute().use { resp ->
                     val bodyStr = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         throw IOException(extractError(resp.code, bodyStr))

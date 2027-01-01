@@ -39,7 +39,9 @@ const APP_PALETTE = [
 ];
 
 export function HomePage({ isDark, onNotify }: HomePageProps) {
-  const todayStr = useMemo(() => toDateInputValue(new Date()), []);
+  const [todayStr, setTodayStr] = useState<string>(() => toDateInputValue(new Date()));
+  const todayStrRef = useRef(todayStr);
+  todayStrRef.current = todayStr;
   const [rangeMode, setRangeMode] = useState<RangeMode>("day");
   const [anchorDate, setAnchorDate] = useState<string>(todayStr);
   const [customStart, setCustomStart] = useState<string>(todayStr);
@@ -117,13 +119,56 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
     };
   }, [loadStats]);
 
-  // Auto refresh every 15s when viewing current day/range
+  // Keep todayStr in sync across midnight and advance anchorDate when tracking "today"
   useEffect(() => {
+    const syncToday = () => {
+      const nextToday = toDateInputValue(new Date());
+      const prevToday = todayStrRef.current;
+      if (nextToday !== prevToday) {
+        todayStrRef.current = nextToday;
+        setTodayStr(nextToday);
+        setAnchorDate((prev) => (prev === prevToday ? nextToday : prev));
+        setCustomStart((prev) => (prev === prevToday ? nextToday : prev));
+        setCustomEnd((prev) => (prev === prevToday ? nextToday : prev));
+      }
+    };
+    const timer = window.setInterval(syncToday, 30000);
+    const onVisibility = () => {
+      if (!document.hidden) syncToday();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  // Auto refresh every 15s only when page is visible and range includes current time
+  useEffect(() => {
+    const nowInit = Math.floor(Date.now() / 1000);
+    if (range.endTs <= nowInit) {
+      return;
+    }
+    const coversNow = () => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      return range.startTs <= nowSec && nowSec < range.endTs;
+    };
     const timer = window.setInterval(() => {
-      loadStats();
+      if (!document.hidden && coversNow()) {
+        void loadStats();
+      }
     }, 15000);
-    return () => window.clearInterval(timer);
-  }, [loadStats]);
+    const onVisibility = () => {
+      if (!document.hidden && coversNow()) {
+        void loadStats();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [loadStats, range.startTs, range.endTs]);
 
   const handleShift = (dir: -1 | 1) => {
     if (rangeMode === "day") {
@@ -154,13 +199,28 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
 
   const topCategory = stats?.byCategory[0] ?? null;
 
+  // Initialize ECharts instance and bind resize listeners once on mount
+  useEffect(() => {
+    const el = chartRef.current;
+    if (!el) return;
+    const chart = echarts.init(el);
+    chartInstanceRef.current = chart;
+    const handleResize = () => chart.resize();
+    window.addEventListener("resize", handleResize);
+    const resizeObserver = new ResizeObserver(handleResize);
+    resizeObserver.observe(el);
+    return () => {
+      window.removeEventListener("resize", handleResize);
+      resizeObserver.disconnect();
+      chart.dispose();
+      chartInstanceRef.current = null;
+    };
+  }, []);
+
   // Render ECharts donut chart
   useEffect(() => {
-    if (!chartRef.current) return;
-    if (!chartInstanceRef.current) {
-      chartInstanceRef.current = echarts.init(chartRef.current);
-    }
     const chart = chartInstanceRef.current;
+    if (!chart) return;
 
     const seriesData =
       chartMode === "category"
@@ -265,23 +325,7 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
         setSelectedAppId((prev) => (prev === id ? null : id));
       }
     });
-
-    const handleResize = () => chart.resize();
-    window.addEventListener("resize", handleResize);
-    const resizeObserver = new ResizeObserver(() => chart.resize());
-    resizeObserver.observe(chartRef.current);
-    return () => {
-      window.removeEventListener("resize", handleResize);
-      resizeObserver.disconnect();
-    };
   }, [stats, chartMode, isDark, selectedCategoryId, selectedAppId]);
-
-  useEffect(() => {
-    return () => {
-      chartInstanceRef.current?.dispose();
-      chartInstanceRef.current = null;
-    };
-  }, []);
 
   const handleRowClick = (appId: number, categoryId: number) => {
     if (chartMode === "app") {

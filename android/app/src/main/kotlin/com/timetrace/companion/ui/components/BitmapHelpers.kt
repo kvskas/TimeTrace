@@ -29,7 +29,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 object BitmapMemoryCache {
-    private val cache = LruCache<String, ImageBitmap>(120)
+    private val maxCacheKb: Int =
+        ((Runtime.getRuntime().maxMemory() / 1024L).toInt() / 16).coerceIn(4 * 1024, 16 * 1024)
+
+    private val cache = object : LruCache<String, ImageBitmap>(maxCacheKb) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int {
+            return ((value.width.toLong() * value.height.toLong() * 4L) / 1024L)
+                .toInt()
+                .coerceAtLeast(1)
+        }
+    }
 
     fun get(key: String): ImageBitmap? = cache.get(key)
     fun put(key: String, bitmap: ImageBitmap) {
@@ -49,7 +58,7 @@ fun AppIconImage(
             value = null
             return@produceState
         }
-        val cacheKey = "icon:$packageName:${iconBase64.length}"
+        val cacheKey = "icon:$packageName:${iconBase64.hashCode()}"
         BitmapMemoryCache.get(cacheKey)?.let {
             value = it
             return@produceState

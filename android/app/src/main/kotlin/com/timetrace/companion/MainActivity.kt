@@ -78,22 +78,7 @@ private fun TimeTraceCompanionRoot(viewModel: MainViewModel) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var pendingExportOnlyUnsynced by remember { mutableStateOf(true) }
 
-    val prefs by viewModel.prefs.collectAsStateWithLifecycle()
-    val health by viewModel.health.collectAsStateWithLifecycle()
-    val pendingCount by viewModel.pendingCount.collectAsStateWithLifecycle()
-    val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
-    val isDiscovering by viewModel.isDiscovering.collectAsStateWithLifecycle()
-    val discoveredPcs by viewModel.discoveredPcs.collectAsStateWithLifecycle()
-    val dayOptions by viewModel.dayOptions.collectAsStateWithLifecycle()
-    val selectedDayIndex by viewModel.selectedDayIndex.collectAsStateWithLifecycle()
-    val overview by viewModel.dayOverview.collectAsStateWithLifecycle()
-    val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
-    val recentPlays by viewModel.recentPlays.collectAsStateWithLifecycle()
-    val appsMap by viewModel.appsMap.collectAsStateWithLifecycle()
-    val whitelistApps by viewModel.whitelistApps.collectAsStateWithLifecycle()
-    val allInstalledLoaded by viewModel.allInstalledAppsLoaded.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
-
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(statusBanner) {
@@ -159,52 +144,11 @@ private fun TimeTraceCompanionRoot(viewModel: MainViewModel) {
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Rounded.BarChart, contentDescription = "概览") },
-                    label = { Text("概览") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Rounded.MusicNote, contentDescription = "听歌") },
-                    label = { Text("听歌") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = {
-                        BadgedBox(
-                            badge = {
-                                if (pendingCount > 0) {
-                                    Badge { Text(if (pendingCount > 99) "99+" else pendingCount.toString()) }
-                                }
-                            }
-                        ) {
-                            Icon(Icons.Rounded.Sync, contentDescription = "同步")
-                        }
-                    },
-                    label = { Text("同步") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 3,
-                    onClick = { selectedTab = 3 },
-                    icon = {
-                        BadgedBox(
-                            badge = {
-                                if (health.hasCriticalIssue) {
-                                    Badge()
-                                }
-                            }
-                        ) {
-                            Icon(Icons.Rounded.Settings, contentDescription = "设置")
-                        }
-                    },
-                    label = { Text("设置") }
-                )
-            }
+            CompanionBottomBar(
+                selectedTab = selectedTab,
+                onSelectTab = { selectedTab = it },
+                viewModel = viewModel
+            )
         }
     ) { innerPadding ->
         Box(
@@ -213,39 +157,19 @@ private fun TimeTraceCompanionRoot(viewModel: MainViewModel) {
                 .padding(innerPadding)
         ) {
             when (selectedTab) {
-                0 -> OverviewScreen(
-                    prefs = prefs,
-                    health = health,
-                    pendingCount = pendingCount,
-                    isSyncing = isSyncing,
-                    dayOptions = dayOptions,
-                    selectedDayIndex = selectedDayIndex,
-                    overview = overview,
-                    onSelectDay = viewModel::selectDay,
-                    onSyncClick = viewModel::triggerManualSync,
+                0 -> OverviewTab(
+                    viewModel = viewModel,
                     onOpenSyncTab = { selectedTab = 2 },
                     onOpenSettingsTab = { selectedTab = 3 }
                 )
 
-                1 -> MusicScreen(
-                    coverStore = viewModel.coverStore,
-                    nowPlaying = nowPlaying,
-                    recentPlays = recentPlays,
-                    appsMap = appsMap,
-                    whitelistApps = whitelistApps,
-                    allInstalledLoaded = allInstalledLoaded,
-                    hasNotificationPermission = health.hasNotificationListener,
-                    onToggleWhitelist = viewModel::toggleMusicWhitelist,
-                    onLoadAllApps = viewModel::refreshWhitelistApps,
+                1 -> MusicTab(
+                    viewModel = viewModel,
                     onOpenSettingsTab = { selectedTab = 3 }
                 )
 
-                2 -> SyncScreen(
-                    prefs = prefs,
-                    pendingCount = pendingCount,
-                    isSyncing = isSyncing,
-                    isDiscovering = isDiscovering,
-                    discoveredPcs = discoveredPcs,
+                2 -> SyncTab(
+                    viewModel = viewModel,
                     onScanQr = {
                         val hasCam = ContextCompat.checkSelfPermission(
                             context,
@@ -257,12 +181,6 @@ private fun TimeTraceCompanionRoot(viewModel: MainViewModel) {
                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                         }
                     },
-                    onDiscover = viewModel::discoverPcs,
-                    onSaveAndTest = { host, port, token ->
-                        viewModel.saveAndTestPairing(host, port, token)
-                    },
-                    onSyncNow = viewModel::triggerManualSync,
-                    onClearPairing = viewModel::clearPairing,
                     onExportOffline = { onlyUnsynced ->
                         pendingExportOnlyUnsynced = onlyUnsynced
                         val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
@@ -270,9 +188,8 @@ private fun TimeTraceCompanionRoot(viewModel: MainViewModel) {
                     }
                 )
 
-                3 -> SettingsScreen(
-                    prefs = prefs,
-                    health = health,
+                3 -> SettingsTab(
+                    viewModel = viewModel,
                     onToggleKeepAlive = { enabled ->
                         if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             val granted = ContextCompat.checkSelfPermission(
@@ -281,19 +198,175 @@ private fun TimeTraceCompanionRoot(viewModel: MainViewModel) {
                             ) == PackageManager.PERMISSION_GRANTED
                             if (!granted) {
                                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                return@SettingsScreen
+                                return@SettingsTab
                             }
                         }
                         viewModel.setForegroundKeepAliveEnabled(enabled)
-                    },
-                    onToggleAllowHttpsCover = viewModel::setAllowHttpsCoverFetch,
-                    onSaveDeviceName = viewModel::setDeviceName,
-                    onAutostartConfirmedChange = viewModel::setMiuiAutostartConfirmed,
-                    onCleanupCache = viewModel::cleanupSyncedCacheNow
+                    }
                 )
             }
         }
     }
+}
+
+@Composable
+private fun CompanionBottomBar(
+    selectedTab: Int,
+    onSelectTab: (Int) -> Unit,
+    viewModel: MainViewModel
+) {
+    val pendingCount by viewModel.pendingCount.collectAsStateWithLifecycle()
+    val health by viewModel.health.collectAsStateWithLifecycle()
+
+    NavigationBar {
+        NavigationBarItem(
+            selected = selectedTab == 0,
+            onClick = { onSelectTab(0) },
+            icon = { Icon(Icons.Rounded.BarChart, contentDescription = "概览") },
+            label = { Text("概览") }
+        )
+        NavigationBarItem(
+            selected = selectedTab == 1,
+            onClick = { onSelectTab(1) },
+            icon = { Icon(Icons.Rounded.MusicNote, contentDescription = "听歌") },
+            label = { Text("听歌") }
+        )
+        NavigationBarItem(
+            selected = selectedTab == 2,
+            onClick = { onSelectTab(2) },
+            icon = {
+                BadgedBox(
+                    badge = {
+                        if (pendingCount > 0) {
+                            Badge { Text(if (pendingCount > 99) "99+" else pendingCount.toString()) }
+                        }
+                    }
+                ) {
+                    Icon(Icons.Rounded.Sync, contentDescription = "同步")
+                }
+            },
+            label = { Text("同步") }
+        )
+        NavigationBarItem(
+            selected = selectedTab == 3,
+            onClick = { onSelectTab(3) },
+            icon = {
+                BadgedBox(
+                    badge = {
+                        if (health.hasCriticalIssue) {
+                            Badge()
+                        }
+                    }
+                ) {
+                    Icon(Icons.Rounded.Settings, contentDescription = "设置")
+                }
+            },
+            label = { Text("设置") }
+        )
+    }
+}
+
+@Composable
+private fun OverviewTab(
+    viewModel: MainViewModel,
+    onOpenSyncTab: () -> Unit,
+    onOpenSettingsTab: () -> Unit
+) {
+    val prefs by viewModel.prefs.collectAsStateWithLifecycle()
+    val health by viewModel.health.collectAsStateWithLifecycle()
+    val pendingCount by viewModel.pendingCount.collectAsStateWithLifecycle()
+    val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
+    val dayOptions by viewModel.dayOptions.collectAsStateWithLifecycle()
+    val selectedDayIndex by viewModel.selectedDayIndex.collectAsStateWithLifecycle()
+    val overview by viewModel.dayOverview.collectAsStateWithLifecycle()
+
+    OverviewScreen(
+        prefs = prefs,
+        health = health,
+        pendingCount = pendingCount,
+        isSyncing = isSyncing,
+        dayOptions = dayOptions,
+        selectedDayIndex = selectedDayIndex,
+        overview = overview,
+        onSelectDay = viewModel::selectDay,
+        onSyncClick = viewModel::triggerManualSync,
+        onOpenSyncTab = onOpenSyncTab,
+        onOpenSettingsTab = onOpenSettingsTab
+    )
+}
+
+@Composable
+private fun MusicTab(
+    viewModel: MainViewModel,
+    onOpenSettingsTab: () -> Unit
+) {
+    val health by viewModel.health.collectAsStateWithLifecycle()
+    val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
+    val recentPlays by viewModel.recentPlays.collectAsStateWithLifecycle()
+    val appsMap by viewModel.appsMap.collectAsStateWithLifecycle()
+    val whitelistApps by viewModel.whitelistApps.collectAsStateWithLifecycle()
+    val allInstalledLoaded by viewModel.allInstalledAppsLoaded.collectAsStateWithLifecycle()
+
+    MusicScreen(
+        coverStore = viewModel.coverStore,
+        nowPlaying = nowPlaying,
+        recentPlays = recentPlays,
+        appsMap = appsMap,
+        whitelistApps = whitelistApps,
+        allInstalledLoaded = allInstalledLoaded,
+        hasNotificationPermission = health.hasNotificationListener,
+        onToggleWhitelist = viewModel::toggleMusicWhitelist,
+        onLoadAllApps = viewModel::refreshWhitelistApps,
+        onOpenSettingsTab = onOpenSettingsTab
+    )
+}
+
+@Composable
+private fun SyncTab(
+    viewModel: MainViewModel,
+    onScanQr: () -> Unit,
+    onExportOffline: (Boolean) -> Unit
+) {
+    val prefs by viewModel.prefs.collectAsStateWithLifecycle()
+    val pendingCount by viewModel.pendingCount.collectAsStateWithLifecycle()
+    val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
+    val isDiscovering by viewModel.isDiscovering.collectAsStateWithLifecycle()
+    val discoveredPcs by viewModel.discoveredPcs.collectAsStateWithLifecycle()
+
+    SyncScreen(
+        prefs = prefs,
+        pendingCount = pendingCount,
+        isSyncing = isSyncing,
+        isDiscovering = isDiscovering,
+        discoveredPcs = discoveredPcs,
+        onScanQr = onScanQr,
+        onDiscover = viewModel::discoverPcs,
+        onSaveAndTest = { host, port, token ->
+            viewModel.saveAndTestPairing(host, port, token)
+        },
+        onSyncNow = viewModel::triggerManualSync,
+        onClearPairing = viewModel::clearPairing,
+        onExportOffline = onExportOffline
+    )
+}
+
+@Composable
+private fun SettingsTab(
+    viewModel: MainViewModel,
+    onToggleKeepAlive: (Boolean) -> Unit
+) {
+    val prefs by viewModel.prefs.collectAsStateWithLifecycle()
+    val health by viewModel.health.collectAsStateWithLifecycle()
+
+    SettingsScreen(
+        prefs = prefs,
+        health = health,
+        onToggleKeepAlive = onToggleKeepAlive,
+        onToggleAllowHttpsCover = viewModel::setAllowHttpsCoverFetch,
+        onSaveDeviceName = viewModel::setDeviceName,
+        onAutostartConfirmedChange = viewModel::setMiuiAutostartConfirmed,
+        onCleanupCache = viewModel::cleanupSyncedCacheNow
+    )
 }
 
 private fun buildScanOptions(): ScanOptions = ScanOptions().apply {

@@ -1,3 +1,5 @@
+import { sanitizeHexColor, sanitizeImageDataUrl } from "../utils/html";
+
 interface AppIconProps {
   iconBase64?: string | null;
   name: string;
@@ -6,10 +8,11 @@ interface AppIconProps {
 }
 
 export function AppIcon({ iconBase64, name, color = "#6366f1", size = 24 }: AppIconProps) {
-  if (iconBase64) {
+  const safeSrc = sanitizeImageDataUrl(iconBase64);
+  if (safeSrc) {
     return (
       <img
-        src={iconBase64.startsWith("data:") ? iconBase64 : `data:image/png;base64,${iconBase64}`}
+        src={safeSrc}
         alt={name}
         width={size}
         height={size}
@@ -19,6 +22,7 @@ export function AppIcon({ iconBase64, name, color = "#6366f1", size = 24 }: AppI
     );
   }
 
+  const safeColor = sanitizeHexColor(color, "#6366f1");
   const initial = (name.trim()[0] || "?").toUpperCase();
   return (
     <span
@@ -26,7 +30,7 @@ export function AppIcon({ iconBase64, name, color = "#6366f1", size = 24 }: AppI
       style={{
         width: size,
         height: size,
-        backgroundColor: color,
+        backgroundColor: safeColor,
         fontSize: Math.max(10, Math.round(size * 0.48)),
       }}
     >

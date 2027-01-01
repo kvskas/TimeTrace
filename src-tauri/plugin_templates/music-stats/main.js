@@ -145,6 +145,26 @@
       .replace(/'/g, "&#39;");
   }
 
+  const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+  const IMAGE_DATA_URL_RE =
+    /^data:image\/(?:png|jpe?g|webp|gif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i;
+  const RAW_BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
+
+  function sanitizeHexColor(raw, fallback = "#6366f1") {
+    const s = typeof raw === "string" ? raw.trim() : "";
+    return HEX_COLOR_RE.test(s) ? s : fallback;
+  }
+
+  function sanitizeImageSrc(raw) {
+    if (typeof raw !== "string") return null;
+    const s = raw.trim();
+    if (!s) return null;
+    if (s.toLowerCase().startsWith("data:")) {
+      return IMAGE_DATA_URL_RE.test(s) ? s : null;
+    }
+    return RAW_BASE64_RE.test(s) ? `data:image/png;base64,${s}` : null;
+  }
+
   function formatDuration(totalSeconds) {
     const safe = Number.isFinite(totalSeconds) ? totalSeconds : 0;
     const sec = Math.max(0, Math.floor(safe));
@@ -224,11 +244,9 @@
 
   function renderIconHtml(app, large) {
     const cls = large ? "app-icon app-icon-lg" : "app-icon";
-    if (app && app.iconBase64) {
-      const src = app.iconBase64.startsWith("data:")
-        ? app.iconBase64
-        : `data:image/png;base64,${app.iconBase64}`;
-      return `<span class="${cls}"><img src="${escapeHtml(src)}" alt="" /></span>`;
+    const safeSrc = sanitizeImageSrc(app && app.iconBase64);
+    if (safeSrc) {
+      return `<span class="${cls}"><img src="${escapeHtml(safeSrc)}" alt="" /></span>`;
     }
     const ch = (app?.effectiveName || app?.displayName || "?").slice(0, 1).toUpperCase();
     return `<span class="${cls}">${escapeHtml(ch)}</span>`;
@@ -1046,19 +1064,23 @@
     }
   }
 
+  function applyNowPlaying(np) {
+    state.nowPlaying = np || null;
+    const sig = np && np.isPlaying && np.title
+      ? `${np.deviceId || ""}|${np.sourceAppId || ""}|${np.title}|${np.artist || ""}|1`
+      : "idle";
+    if (lastNpSig && lastNpSig !== sig) {
+      scheduleDataReload(800);
+    }
+    lastNpSig = sig;
+    renderNowPlaying();
+  }
+
   async function pollNowPlaying() {
     try {
       const deviceId = state.deviceFilter === "all" ? null : state.deviceFilter;
       const np = await TT.getNowPlaying({ deviceId });
-      state.nowPlaying = np || null;
-      const sig = np && np.isPlaying && np.title
-        ? `${np.deviceId || ""}|${np.sourceAppId || ""}|${np.title}|${np.artist || ""}|1`
-        : "idle";
-      if (lastNpSig && lastNpSig !== sig) {
-        scheduleDataReload(800);
-      }
-      lastNpSig = sig;
-      renderNowPlaying();
+      applyNowPlaying(np);
     } catch (_) {}
   }
 
@@ -1090,7 +1112,9 @@
       if (np.album) parts.push(np.album);
       metaEl.textContent = parts.length > 0 ? parts.join(" · ") : "未知歌手";
 
-      const coverSrc = np.coverDataUrl || (np.coverHash ? state.coverCache.get(np.coverHash) : null);
+      const coverSrc = sanitizeImageSrc(
+        np.coverDataUrl || (np.coverHash ? state.coverCache.get(np.coverHash) : null)
+      );
       if (coverSrc) {
         coverEl.innerHTML = `<img src="${escapeHtml(coverSrc)}" alt="" />`;
       } else {
@@ -1222,7 +1246,7 @@
     const maxSec = c.leaderboard[0].totalSeconds || 1;
     container.innerHTML = c.leaderboard
       .map((item, idx) => {
-        const color = PALETTE[idx % PALETTE.length];
+        const color = sanitizeHexColor(PALETTE[idx % PALETTE.length]);
         const pct = Math.max(2, (item.totalSeconds / maxSec) * 100);
         const tagsHtml = item.tags
           .map((t) => `<span class="mini-tag">${escapeHtml(t)}</span>`)
@@ -1290,7 +1314,7 @@
       container.innerHTML = `<div class="album-grid">${media.albums
         .slice(0, 48)
         .map((alb) => {
-          const coverSrc = alb.coverHash ? state.coverCache.get(alb.coverHash) : null;
+          const coverSrc = sanitizeImageSrc(alb.coverHash ? state.coverCache.get(alb.coverHash) : null);
           const coverInner = coverSrc
             ? `<img src="${escapeHtml(coverSrc)}" alt="" />`
             : `<span class="album-cover-fallback">♪</span>`;
@@ -1335,7 +1359,7 @@
               ${tracks
                 .slice(0, 50)
                 .map((t, i) => {
-                  const coverSrc = t.coverHash ? state.coverCache.get(t.coverHash) : null;
+                  const coverSrc = sanitizeImageSrc(t.coverHash ? state.coverCache.get(t.coverHash) : null);
                   const thumb = coverSrc ? `<img src="${escapeHtml(coverSrc)}" alt="" />` : "♪";
                   return `
                     <tr>
@@ -1402,7 +1426,7 @@
           <tbody>
             ${media.recent
               .map((p) => {
-                const coverSrc = p.coverHash ? state.coverCache.get(p.coverHash) : null;
+                const coverSrc = sanitizeImageSrc(p.coverHash ? state.coverCache.get(p.coverHash) : null);
                 const thumb = coverSrc ? `<img src="${escapeHtml(coverSrc)}" alt="" />` : "♪";
                 return `
                   <tr>
@@ -1446,20 +1470,23 @@
 
     catEl.innerHTML = act.categories
       .map(
-        (cat) => `
+        (cat) => {
+          const safeColor = sanitizeHexColor(cat.color);
+          return `
         <div class="activity-row">
           <div class="activity-row-top">
             <div class="activity-name-wrap">
-              <span class="color-dot" style="background:${escapeHtml(cat.color)};"></span>
+              <span class="color-dot" style="background:${safeColor};"></span>
               <span class="activity-name">${escapeHtml(cat.name)}</span>
             </div>
             <span class="activity-val">${formatDuration(cat.seconds)} · ${cat.pct.toFixed(1)}%</span>
           </div>
           <div class="activity-bar-bg">
-            <div class="activity-bar-fill" style="width:${Math.max(1, cat.pct).toFixed(1)}%;background:${escapeHtml(cat.color)};"></div>
+            <div class="activity-bar-fill" style="width:${Math.max(1, cat.pct).toFixed(1)}%;background:${safeColor};"></div>
           </div>
         </div>
-      `
+      `;
+        }
       )
       .join("");
 
@@ -1468,20 +1495,23 @@
     } else {
       appEl.innerHTML = act.apps
         .map(
-          (app) => `
+          (app) => {
+            const safeColor = sanitizeHexColor(app.color);
+            return `
           <div class="activity-row">
             <div class="activity-row-top">
               <div class="activity-name-wrap">
-                <span class="color-dot" style="background:${escapeHtml(app.color)};"></span>
+                <span class="color-dot" style="background:${safeColor};"></span>
                 <span class="activity-name">${escapeHtml(app.name)}</span>
               </div>
               <span class="activity-val">${formatDuration(app.seconds)} · ${app.pct.toFixed(1)}%</span>
             </div>
             <div class="activity-bar-bg">
-              <div class="activity-bar-fill" style="width:${Math.max(1, app.pct).toFixed(1)}%;background:${escapeHtml(app.color)};"></div>
+              <div class="activity-bar-fill" style="width:${Math.max(1, app.pct).toFixed(1)}%;background:${safeColor};"></div>
             </div>
           </div>
-        `
+        `;
+          }
         )
         .join("");
     }
@@ -1810,7 +1840,7 @@
         (cat) => `
         <label class="cat-check-item">
           <input type="checkbox" data-cat-id="${cat.id}" ${catSet.has(cat.id) ? "checked" : ""} />
-          <span class="color-dot" style="background:${escapeHtml(cat.color)};"></span>
+          <span class="color-dot" style="background:${sanitizeHexColor(cat.color)};"></span>
           <span>${escapeHtml(cat.name)}</span>
         </label>
       `
@@ -2173,8 +2203,30 @@
       });
     }
     if (typeof TT.onNowPlayingUpdated === "function") {
-      TT.onNowPlayingUpdated(() => {
-        void pollNowPlaying();
+      TT.onNowPlayingUpdated((payload) => {
+        if (payload && payload.isPlaying && payload.title) {
+          const payloadDev = payload.deviceId || null;
+          if (state.deviceFilter === "all") {
+            const currentLocalActive =
+              state.nowPlaying &&
+              state.nowPlaying.isPlaying &&
+              (!state.nowPlaying.deviceId || state.nowPlaying.deviceId === "local");
+            if (currentLocalActive && payloadDev && payloadDev !== "local") {
+              return;
+            }
+            applyNowPlaying(payload);
+          } else if (state.deviceFilter === payloadDev) {
+            applyNowPlaying(payload);
+          }
+          return;
+        }
+        if (state.deviceFilter === "local") return;
+        const currentIsLocal =
+          state.nowPlaying &&
+          state.nowPlaying.isPlaying &&
+          (!state.nowPlaying.deviceId || state.nowPlaying.deviceId === "local");
+        if (currentIsLocal) return;
+        applyNowPlaying(null);
       });
     }
     npTimer = setInterval(pollNowPlaying, 3000);

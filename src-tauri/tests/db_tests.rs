@@ -1028,7 +1028,7 @@ fn test_music_stats_plugin_template_and_capabilities() {
     assert!(updated_main.contains("KNOWN_MUSIC_ANDROID_KEYS"));
     assert!(updated_main.contains("activityMatchMode"));
     let updated_manifest = fs::read_to_string(plugin_dir.join("manifest.json")).unwrap();
-    assert!(updated_manifest.contains("\"version\": \"1.3.1\""));
+    assert!(updated_manifest.contains("\"version\": \"1.3.2\""));
     assert!(updated_manifest.contains("\"media:write\""));
     // User plugin_data must remain untouched
     assert_eq!(
@@ -2387,7 +2387,7 @@ fn test_p0_security_and_migration_regressions() {
     assert!(bundle_with_net.html.contains("ok.example/a.css"));
     assert!(bundle_with_net.html.contains("ok.example/a.js"));
 
-    // Built-in music-stats auto-upgrades 1.2.0 -> 1.3.1 with media:write while keeping plugin_data
+    // Built-in music-stats auto-upgrades 1.2.0 -> 1.3.2 with media:write while keeping plugin_data
     let ms_dir = plug_dir.join("plugins/music-stats");
     fs::create_dir_all(&ms_dir).unwrap();
     fs::write(
@@ -2401,7 +2401,7 @@ fn test_p0_security_and_migration_regressions() {
     let upgraded = plugins::sync_outdated_builtin_plugins(&plug_dir);
     assert!(upgraded.contains(&"music-stats".to_string()));
     let ms_manifest = fs::read_to_string(ms_dir.join("manifest.json")).unwrap();
-    assert!(ms_manifest.contains("\"1.3.1\""));
+    assert!(ms_manifest.contains("\"1.3.2\""));
     assert!(ms_manifest.contains("\"media:write\""));
     assert_eq!(
         fs::read_to_string(plug_dir.join("plugin_data/music-stats.json")).unwrap(),
@@ -2414,11 +2414,11 @@ fn test_p0_security_and_migration_regressions() {
     let gs_dir = mod_dir.join("plugins/game-stats");
     let gs_old_manifest = fs::read_to_string(gs_dir.join("manifest.json"))
         .unwrap()
-        .replace("\"1.1.0\"", "\"1.0.0\"");
+        .replace("\"1.1.1\"", "\"1.0.0\"");
     fs::write(gs_dir.join("manifest.json"), &gs_old_manifest).unwrap();
     let gs_marker = fs::read_to_string(gs_dir.join(".builtin-hashes.json"))
         .unwrap()
-        .replace("\"1.1.0\"", "\"1.0.0\"");
+        .replace("\"1.1.1\"", "\"1.0.0\"");
     fs::write(gs_dir.join(".builtin-hashes.json"), &gs_marker).unwrap();
     fs::write(gs_dir.join("main.js"), "// user custom edit").unwrap();
     assert!(plugins::sync_outdated_builtin_plugins(&mod_dir).is_empty());
@@ -2466,4 +2466,210 @@ fn test_p0_security_and_migration_regressions() {
     let _ = fs::remove_dir_all(&src_dir);
     let _ = fs::remove_dir_all(&dst_dir);
     let _ = fs::remove_dir_all(&plug_dir);
+}
+
+#[test]
+fn test_p2_wal_read_write_separation_and_indexes() {
+    use rusqlite::Connection;
+    use std::sync::Arc;
+    use std::thread;
+    use timetrace_lib::models::MigrateMode;
+
+    let dir = temp_db_dir("p2_wal_sep");
+    let mig_dir = temp_db_dir("p2_wal_sep_mig");
+    let _ = fs::remove_dir_all(&mig_dir);
+    let db = Arc::new(Database::open(dir.clone()).unwrap());
+
+    // Verify normalized partial indexes on media_plays exist
+    let conn = Connection::open(dir.join("timetrace.db")).unwrap();
+    for idx_name in [
+        "idx_media_plays_album_artist_norm",
+        "idx_media_plays_title_artist_norm",
+        "idx_media_plays_cover_hash",
+    ] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [idx_name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "missing index {}", idx_name);
+    }
+    drop(conn);
+
+    // Concurrent writes and reads across threads using separate write/read connections
+    let (app_id, _) = db
+        .upsert_app("walapp.exe", "walapp.exe", "WalApp", None, None, 1000)
+        .unwrap();
+    let writer_db = Arc::clone(&db);
+    let writer = thread::spawn(move || {
+        for i in 0..40i64 {
+            writer_db
+                .insert_segment(app_id, 1000 + i * 10, 1005 + i * 10)
+                .unwrap();
+        }
+    });
+    let reader_db = Arc::clone(&db);
+    let reader = thread::spawn(move || {
+        for _ in 0..40 {
+            let _ = reader_db.get_home_stats(0, 10_000).unwrap();
+            let _ = reader_db.list_apps(true).unwrap();
+            let _ = reader_db.list_categories().unwrap();
+        }
+    });
+    writer.join().unwrap();
+    reader.join().unwrap();
+    assert_eq!(db.get_home_stats(0, 10_000).unwrap().total_seconds, 200);
+
+    // Backup export, restore, and migrate must cleanly reset read_conn
+    let backup_path = dir.join("manual_export.db");
+    db.export_sqlite_backup(&backup_path).unwrap();
+    let snap = db.create_manual_backup(2000).unwrap();
+    db.insert_segment(app_id, 5000, 5100).unwrap();
+    assert_eq!(db.get_home_stats(0, 10_000).unwrap().total_seconds, 300);
+
+    db.restore_from_backup(&snap.file_name).unwrap();
+    assert_eq!(db.get_home_stats(0, 10_000).unwrap().total_seconds, 200);
+
+    let boot_dir = temp_db_dir("p2_wal_sep_boot");
+    db.migrate_data_dir_with_bootstrap_dir(mig_dir.clone(), MigrateMode::Move, Some(&boot_dir))
+        .unwrap();
+    assert_eq!(db.get_home_stats(0, 10_000).unwrap().total_seconds, 200);
+    assert_eq!(db.data_dir(), mig_dir);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&mig_dir);
+    let _ = fs::remove_dir_all(&boot_dir);
+}
+
+#[test]
+fn test_p2_multi_device_now_playing_slots() {
+    use base64::Engine;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+    use timetrace_lib::sync_server::LanSyncController;
+
+    fn http_call(
+        port: u16,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {}\r\n", t))
+            .unwrap_or_default();
+        let req = format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            method,
+            path,
+            port,
+            auth,
+            body.as_bytes().len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let status = resp
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        let resp_body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        (status, resp_body.to_string())
+    }
+
+    let dir = temp_db_dir("p2_np_slots");
+    let db = Arc::new(Database::open(dir.clone()).unwrap());
+    let token = db.get_or_create_sync_token().unwrap();
+    let server = LanSyncController::new(Arc::clone(&db));
+    let port = server.start_bound_for_test("127.0.0.1:0").unwrap();
+
+    // Two distinct valid minimal PNGs (1x1 red / 1x1 blue)
+    let png_a: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let png_b: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
+        0x60, 0xF8, 0xFF, 0x00, 0x03, 0x01, 0x01, 0xFF, 0x6D, 0x29, 0x9E, 0x94, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let b64_a = base64::engine::general_purpose::STANDARD.encode(&png_a);
+    let b64_b = base64::engine::general_purpose::STANDARD.encode(&png_b);
+
+    let body_a = serde_json::json!({
+        "deviceId": "phone-a",
+        "deviceName": "Phone A",
+        "packageName": "com.tencent.qqmusic",
+        "appName": "QQ音乐",
+        "title": "Song A",
+        "artist": "Artist A",
+        "album": "Album A",
+        "isPlaying": true,
+        "coverBase64": b64_a,
+        "startedAtTs": 1700000001
+    })
+    .to_string();
+    let body_b = serde_json::json!({
+        "deviceId": "phone-b",
+        "deviceName": "Phone B",
+        "packageName": "com.spotify.music",
+        "appName": "Spotify",
+        "title": "Song B",
+        "artist": "Artist B",
+        "album": "Album B",
+        "isPlaying": true,
+        "coverBase64": b64_b,
+        "startedAtTs": 1700000002
+    })
+    .to_string();
+
+    let (code_a, _) = http_call(port, "POST", "/api/v1/now-playing", Some(&token), &body_a);
+    let (code_b, _) = http_call(port, "POST", "/api/v1/now-playing", Some(&token), &body_b);
+    assert_eq!(code_a, 200);
+    assert_eq!(code_b, 200);
+
+    // Both devices must coexist in their own slots
+    assert_eq!(
+        server.current_remote_now_playing(Some("phone-a")).unwrap().title,
+        "Song A"
+    );
+    assert_eq!(
+        server.current_remote_now_playing(Some("phone-b")).unwrap().title,
+        "Song B"
+    );
+    assert_eq!(server.active_cover_hashes().len(), 2);
+
+    // Stopping device B leaves device A active as the fallback "latest" now-playing
+    let stop_b = serde_json::json!({
+        "deviceId": "phone-b",
+        "packageName": "com.spotify.music",
+        "isPlaying": false
+    })
+    .to_string();
+    let (code_stop, _) = http_call(port, "POST", "/api/v1/now-playing", Some(&token), &stop_b);
+    assert_eq!(code_stop, 200);
+    assert!(server.current_remote_now_playing(Some("phone-b")).is_none());
+    assert_eq!(
+        server.current_remote_now_playing(None).unwrap().device_id.as_deref(),
+        Some("phone-a")
+    );
+    assert_eq!(server.active_cover_hashes().len(), 1);
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
 }

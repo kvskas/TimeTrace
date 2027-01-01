@@ -6,7 +6,7 @@ use base64::Engine;
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -74,6 +74,25 @@ type NowPlayingCallback = Arc<dyn Fn(Option<NowPlayingInfo>) + Send + Sync + 'st
 
 const REMOTE_NOW_PLAYING_TTL_SECS: i64 = 45;
 
+type RemoteNowPlayingMap = HashMap<String, (NowPlayingInfo, i64)>;
+
+fn prune_and_pick_latest(
+    map: &mut RemoteNowPlayingMap,
+    now: i64,
+    device_filter: Option<&str>,
+) -> Option<NowPlayingInfo> {
+    map.retain(|_, (_, updated_at)| now - *updated_at <= REMOTE_NOW_PLAYING_TTL_SECS);
+    let filter = device_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    if let Some(target_id) = filter {
+        return map.get(target_id).map(|(info, _)| info.clone());
+    }
+    map.iter()
+        .max_by(|(id_a, (_, ts_a)), (id_b, (_, ts_b))| ts_a.cmp(ts_b).then_with(|| id_a.cmp(id_b)))
+        .map(|(_, (info, _))| info.clone())
+}
+
 struct RunningServer {
     port: u16,
     selected_ip: Option<String>,
@@ -93,7 +112,7 @@ pub struct LanSyncController {
     lifecycle_lock: Mutex<()>,
     server: Mutex<Option<RunningServer>>,
     last_sync: Arc<Mutex<LastSyncMeta>>,
-    remote_now_playing: Arc<Mutex<Option<(NowPlayingInfo, i64)>>>,
+    remote_now_playing: Arc<Mutex<RemoteNowPlayingMap>>,
     on_sync_completed: Mutex<Option<SyncCallback>>,
     on_now_playing_updated: Mutex<Option<NowPlayingCallback>>,
 }
@@ -136,7 +155,7 @@ impl LanSyncController {
                 ts: None,
                 device_name: None,
             })),
-            remote_now_playing: Arc::new(Mutex::new(None)),
+            remote_now_playing: Arc::new(Mutex::new(HashMap::new())),
             on_sync_completed: Mutex::new(None),
             on_now_playing_updated: Mutex::new(None),
         }
@@ -164,7 +183,7 @@ impl LanSyncController {
     }
 
     pub fn clear_remote_now_playing(&self) {
-        *self.remote_now_playing.lock() = None;
+        self.remote_now_playing.lock().clear();
         let cb = self.on_now_playing_updated.lock().clone();
         if let Some(ref f) = cb {
             f(None);
@@ -176,22 +195,18 @@ impl LanSyncController {
         if trimmed.is_empty() {
             return;
         }
-        let mut cleared = false;
-        {
+        let next_opt = {
             let mut guard = self.remote_now_playing.lock();
-            if guard
-                .as_ref()
-                .map(|(info, _)| info.device_id.as_deref() == Some(trimmed))
-                .unwrap_or(false)
-            {
-                *guard = None;
-                cleared = true;
+            if guard.remove(trimmed).is_some() {
+                Some(prune_and_pick_latest(&mut guard, Utc::now().timestamp(), None))
+            } else {
+                None
             }
-        }
-        if cleared {
+        };
+        if let Some(next) = next_opt {
             let cb = self.on_now_playing_updated.lock().clone();
             if let Some(ref f) = cb {
-                f(None);
+                f(next);
             }
         }
     }
@@ -201,19 +216,26 @@ impl LanSyncController {
             .and_then(|np| np.cover_hash)
     }
 
-    pub fn current_remote_now_playing(&self, device_filter: Option<&str>) -> Option<NowPlayingInfo> {
-        let guard = self.remote_now_playing.lock();
-        let (info, updated_at) = guard.as_ref()?;
-        if Utc::now().timestamp() - *updated_at > REMOTE_NOW_PLAYING_TTL_SECS {
-            return None;
-        }
-        let filter = device_filter.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
-        if let Some(target_id) = filter {
-            if info.device_id.as_deref() != Some(target_id) {
-                return None;
+    pub fn active_cover_hashes(&self) -> Vec<String> {
+        let now = Utc::now().timestamp();
+        let mut guard = self.remote_now_playing.lock();
+        guard.retain(|_, (_, updated_at)| now - *updated_at <= REMOTE_NOW_PLAYING_TTL_SECS);
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (info, _) in guard.values() {
+            if let Some(ref hash) = info.cover_hash {
+                let clean = hash.trim().to_lowercase();
+                if !clean.is_empty() && seen.insert(clean.clone()) {
+                    out.push(clean);
+                }
             }
         }
-        Some(info.clone())
+        out
+    }
+
+    pub fn current_remote_now_playing(&self, device_filter: Option<&str>) -> Option<NowPlayingInfo> {
+        let mut guard = self.remote_now_playing.lock();
+        prune_and_pick_latest(&mut guard, Utc::now().timestamp(), device_filter)
     }
 
     pub fn status(&self) -> Result<LanSyncStatus, String> {
@@ -439,7 +461,7 @@ fn handle_connection(
     mut stream: TcpStream,
     db: Arc<Database>,
     last_sync: Arc<Mutex<LastSyncMeta>>,
-    remote_now_playing: Arc<Mutex<Option<(NowPlayingInfo, i64)>>>,
+    remote_now_playing: Arc<Mutex<RemoteNowPlayingMap>>,
     on_sync_completed: Option<SyncCallback>,
     on_now_playing_updated: Option<NowPlayingCallback>,
 ) {
@@ -538,12 +560,32 @@ fn handle_connection(
                     return;
                 }
             };
-            match db.import_device_sync_payload(&payload) {
-                Ok(result) => {
+            match db.import_device_sync_payload_deferred_dedup(&payload) {
+                Ok((result, superseded_covers)) => {
                     {
                         let mut last = last_sync.lock();
                         last.ts = Some(result.synced_at_ts);
                         last.device_name = Some(result.device_name.clone());
+                    }
+                    if result.saved_covers > 0 || !superseded_covers.is_empty() {
+                        let now = Utc::now().timestamp();
+                        let protected: Vec<String> = {
+                            let mut guard = remote_now_playing.lock();
+                            guard.retain(|_, (_, ts)| now - *ts <= REMOTE_NOW_PLAYING_TTL_SECS);
+                            guard
+                                .values()
+                                .filter_map(|(info, _)| info.cover_hash.clone())
+                                .collect()
+                        };
+                        let db_bg = Arc::clone(&db);
+                        let _ = thread::Builder::new()
+                            .name("timetrace-cover-dedup".to_string())
+                            .spawn(move || {
+                                let _ = db_bg.deduplicate_media_covers_with_unlinked(
+                                    &protected,
+                                    &superseded_covers,
+                                );
+                            });
                     }
                     if let Some(ref cb) = on_sync_completed {
                         cb(&result);
@@ -566,21 +608,19 @@ fn handle_connection(
             let title = push.title.trim().to_string();
             let device_id = push.device_id.trim().to_string();
             if !push.is_playing || title.is_empty() || device_id.is_empty() {
-                let mut cleared = false;
-                if !device_id.is_empty() {
+                let next_opt = if !device_id.is_empty() {
                     let mut guard = remote_now_playing.lock();
-                    if guard
-                        .as_ref()
-                        .map(|(info, _)| info.device_id.as_deref() == Some(device_id.as_str()))
-                        .unwrap_or(false)
-                    {
-                        *guard = None;
-                        cleared = true;
+                    if guard.remove(device_id.as_str()).is_some() {
+                        Some(prune_and_pick_latest(&mut guard, Utc::now().timestamp(), None))
+                    } else {
+                        None
                     }
-                }
-                if cleared {
+                } else {
+                    None
+                };
+                if let Some(next) = next_opt {
                     if let Some(ref cb) = on_now_playing_updated {
-                        cb(None);
+                        cb(next);
                     }
                 }
                 write_json_ok(&mut stream, &serde_json::json!({ "ok": true }));
@@ -648,10 +688,15 @@ fn handle_connection(
                 cover_hash: resolved_cover_hash,
                 cover_data_url,
                 started_at_ts: push.started_at_ts,
-                device_id: Some(device_id),
+                device_id: Some(device_id.clone()),
                 device_name: Some(device_name),
             };
-            *remote_now_playing.lock() = Some((info.clone(), Utc::now().timestamp()));
+            {
+                let now = Utc::now().timestamp();
+                let mut guard = remote_now_playing.lock();
+                guard.retain(|_, (_, updated_at)| now - *updated_at <= REMOTE_NOW_PLAYING_TTL_SECS);
+                guard.insert(device_id, (info.clone(), now));
+            }
             if let Some(ref cb) = on_now_playing_updated {
                 cb(Some(info));
             }

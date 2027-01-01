@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -116,7 +117,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val allInstalledAppsLoaded: StateFlow<Boolean> = _allInstalledAppsLoaded.asStateFlow()
 
     val appsMap: StateFlow<Map<String, AppEntity>> = db.appDao().observeAll()
-        .combine(_selectedDayIndex) { apps, _ -> apps.associateBy { it.packageName } }
+        .map { apps -> apps.associateBy { it.packageName } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     val pendingCount: StateFlow<Int> = combine(
@@ -457,19 +458,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun buildLast7Days(): List<DayOption> {
-        val cal = Calendar.getInstance()
-        cal.set(Calendar.HOUR_OF_DAY, 0)
-        cal.set(Calendar.MINUTE, 0)
-        cal.set(Calendar.SECOND, 0)
-        cal.set(Calendar.MILLISECOND, 0)
-
-        val todayStart = cal.timeInMillis / 1000L
+        val base = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
         return (0..6).map { offset ->
-            val dayStart = todayStart - offset * 86_400L
-            val dayEnd = dayStart + 86_400L
-            val c = Calendar.getInstance().apply { timeInMillis = dayStart * 1000L }
-            val month = c.get(Calendar.MONTH) + 1
-            val dayOfMonth = c.get(Calendar.DAY_OF_MONTH)
+            val startCal = (base.clone() as Calendar).apply {
+                add(Calendar.DAY_OF_YEAR, -offset)
+            }
+            val endCal = (startCal.clone() as Calendar).apply {
+                add(Calendar.DAY_OF_YEAR, 1)
+            }
+            val dayStart = startCal.timeInMillis / 1000L
+            val dayEnd = endCal.timeInMillis / 1000L
+            val month = startCal.get(Calendar.MONTH) + 1
+            val dayOfMonth = startCal.get(Calendar.DAY_OF_MONTH)
             val label = when (offset) {
                 0 -> "今天"
                 1 -> "昨天"

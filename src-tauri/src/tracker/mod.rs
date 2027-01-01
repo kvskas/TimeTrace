@@ -604,12 +604,20 @@ fn tick_once(
         }
 
         if st.is_paused || st.is_locked || st.is_suspended {
+            let had_active = st.active.is_some()
+                || !st.active_audio.is_empty()
+                || st.active_media.is_some()
+                || st.last_audio_keepalive_ts.is_some();
             st.last_audio_keepalive_ts = None;
-            finalize_active_segment(&shared.db, &mut st.active, now, false);
-            finalize_all_audio_segments(&shared.db, &mut st.active_audio);
-            finalize_active_media(&shared.db, &mut st.active_media);
-            *shared.now_playing.lock() = None;
-            let _ = shared.db.checkpoint();
+            if had_active {
+                finalize_active_segment(&shared.db, &mut st.active, now, false);
+                finalize_all_audio_segments(&shared.db, &mut st.active_audio);
+                finalize_active_media(&shared.db, &mut st.active_media);
+            }
+            let had_now_playing = shared.now_playing.lock().take().is_some();
+            if had_active || had_now_playing {
+                let _ = shared.db.checkpoint();
+            }
             return;
         }
 

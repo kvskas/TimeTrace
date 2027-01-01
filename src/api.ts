@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { toDateInputValue } from "./utils/time";
 import type {
   AppInfo,
   AppSettings,
@@ -289,7 +290,7 @@ export const api = {
   },
 
   pickSaveSqlite: async (): Promise<string | null> => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = toDateInputValue(new Date());
     return save({
       title: "导出 SQLite 数据库备份",
       defaultPath: `timetrace-backup-${today}.db`,
@@ -298,7 +299,7 @@ export const api = {
   },
 
   pickSaveCsv: async (): Promise<string | null> => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = toDateInputValue(new Date());
     return save({
       title: "导出 CSV 使用记录",
       defaultPath: `timetrace-export-${today}.csv`,
