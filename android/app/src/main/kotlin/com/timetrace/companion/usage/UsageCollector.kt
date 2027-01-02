@@ -6,7 +6,7 @@ import android.content.Context
 import com.timetrace.companion.data.db.UsageSegmentDao
 import com.timetrace.companion.data.db.UsageSegmentEntity
 import com.timetrace.companion.data.prefs.AppPreferences
-import com.timetrace.companion.system.MiuiHealthChecker
+import com.timetrace.companion.system.SystemHealthChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -29,7 +29,7 @@ class UsageCollector(
 
     suspend fun collectNow(nowMs: Long = System.currentTimeMillis()): CollectResult = mutex.withLock {
         withContext(Dispatchers.IO) {
-            if (!MiuiHealthChecker.hasUsageStatsPermission(appContext)) {
+            if (!SystemHealthChecker.hasUsageStatsPermission(appContext)) {
                 return@withContext CollectResult(collectedCount = 0, permissionMissing = true)
             }
             val manager = appContext.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
@@ -85,7 +85,8 @@ class UsageCollector(
             val output = UsageEventReconstructor.reconstruct(
                 events = rawList,
                 initialOpenPkg = initOpenPkg,
-                initialOpenStartMs = initOpenStartMs
+                initialOpenStartMs = initOpenStartMs,
+                nowMs = nowMs
             )
 
             if (output.segments.isNotEmpty()) {

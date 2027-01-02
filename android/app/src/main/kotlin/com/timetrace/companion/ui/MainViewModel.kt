@@ -16,8 +16,8 @@ import com.timetrace.companion.media.TimeTraceNotificationListenerService
 import com.timetrace.companion.sync.DiscoveredPc
 import com.timetrace.companion.sync.PairingUriParser
 import com.timetrace.companion.system.KeepAliveForegroundService
-import com.timetrace.companion.system.MiuiHealthChecker
-import com.timetrace.companion.system.MiuiHealthSnapshot
+import com.timetrace.companion.system.SystemHealthChecker
+import com.timetrace.companion.system.SystemHealthSnapshot
 import com.timetrace.companion.usage.UsageAndSyncWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -92,9 +92,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val dayOptions: StateFlow<List<DayOption>> = _dayOptions.asStateFlow()
 
     private val _health = MutableStateFlow(
-        MiuiHealthChecker.check(app, app.preferences.current.miuiAutostartConfirmed)
+        SystemHealthChecker.check(app, app.preferences.current.autostartConfirmed)
     )
-    val health: StateFlow<MiuiHealthSnapshot> = _health.asStateFlow()
+    val health: StateFlow<SystemHealthSnapshot> = _health.asStateFlow()
 
     val nowPlaying: StateFlow<NowPlayingState?> = TimeTraceNotificationListenerService.nowPlaying
 
@@ -240,7 +240,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshHealth() {
-        _health.value = MiuiHealthChecker.check(app, app.preferences.current.miuiAutostartConfirmed)
+        _health.value = SystemHealthChecker.check(app, app.preferences.current.autostartConfirmed)
     }
 
     fun selectDay(index: Int) {
@@ -441,8 +441,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = "设备名称已更新"
     }
 
-    fun setMiuiAutostartConfirmed(confirmed: Boolean) {
-        app.preferences.setMiuiAutostartConfirmed(confirmed)
+    fun setAutostartConfirmed(confirmed: Boolean) {
+        app.preferences.setAutostartConfirmed(confirmed)
         refreshHealth()
     }
 

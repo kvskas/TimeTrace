@@ -364,7 +364,7 @@ private fun SettingsTab(
         onToggleKeepAlive = onToggleKeepAlive,
         onToggleAllowHttpsCover = viewModel::setAllowHttpsCoverFetch,
         onSaveDeviceName = viewModel::setDeviceName,
-        onAutostartConfirmedChange = viewModel::setMiuiAutostartConfirmed,
+        onAutostartConfirmedChange = viewModel::setAutostartConfirmed,
         onCleanupCache = viewModel::cleanupSyncedCacheNow
     )
 }

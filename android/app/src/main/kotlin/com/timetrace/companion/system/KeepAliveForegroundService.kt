@@ -30,7 +30,7 @@ class KeepAliveForegroundService : Service() {
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_recent_history)
             .setContentTitle("TimeTrace 伴侣运行中")
-            .setContentText("用于降低 MIUI 锁屏冻结概率，点击打开")
+            .setContentText("用于降低系统锁屏冻结后台的概率，点击打开")
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setOngoing(true)
             .setSilent(true)
@@ -62,7 +62,7 @@ class KeepAliveForegroundService : Service() {
                 "后台防杀保活通知",
                 NotificationManager.IMPORTANCE_MIN
             ).apply {
-                description = "开启后显示低存在感常驻通知，防止 MIUI 冻结听歌与时长采集"
+                description = "开启后显示低存在感常驻通知，防止系统冻结听歌与时长采集"
                 setShowBadge(false)
             }
             manager.createNotificationChannel(channel)

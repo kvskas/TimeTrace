@@ -33,7 +33,7 @@ data class AppPrefsState(
     val foregroundKeepAliveEnabled: Boolean,
     val allowHttpsCoverFetch: Boolean,
     val musicWhitelist: Set<String>,
-    val miuiAutostartConfirmed: Boolean
+    val autostartConfirmed: Boolean
 ) {
     val isPaired: Boolean
         get() = !pairedHost.isNullOrBlank() && !pairedToken.isNullOrBlank() && pairedPort in 1..65535
@@ -103,7 +103,7 @@ class AppPreferences(context: Context) {
             foregroundKeepAliveEnabled = prefs.getBoolean(KEY_FG_KEEP_ALIVE, false),
             allowHttpsCoverFetch = prefs.getBoolean(KEY_ALLOW_HTTPS_COVER, false),
             musicWhitelist = whitelist,
-            miuiAutostartConfirmed = prefs.getBoolean(KEY_MIUI_AUTOSTART_CONFIRMED, false)
+            autostartConfirmed = prefs.getBoolean(KEY_AUTOSTART_CONFIRMED, false)
         )
     }
 
@@ -203,8 +203,8 @@ class AppPreferences(context: Context) {
         }
     }
 
-    fun setMiuiAutostartConfirmed(confirmed: Boolean) {
-        update { putBoolean(KEY_MIUI_AUTOSTART_CONFIRMED, confirmed) }
+    fun setAutostartConfirmed(confirmed: Boolean) {
+        update { putBoolean(KEY_AUTOSTART_CONFIRMED, confirmed) }
     }
 
     private object TokenCipher {
@@ -274,7 +274,7 @@ class AppPreferences(context: Context) {
         private const val KEY_FG_KEEP_ALIVE = "foreground_keep_alive_enabled"
         private const val KEY_ALLOW_HTTPS_COVER = "allow_https_cover_fetch"
         private const val KEY_MUSIC_WHITELIST = "music_whitelist"
-        private const val KEY_MIUI_AUTOSTART_CONFIRMED = "miui_autostart_confirmed"
+        private const val KEY_AUTOSTART_CONFIRMED = "miui_autostart_confirmed"
 
         private fun buildDefaultDeviceName(manufacturer: String, model: String): String {
             val cleanMfg = manufacturer.trim()

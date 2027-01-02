@@ -41,8 +41,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.timetrace.companion.data.prefs.AppPrefsState
-import com.timetrace.companion.system.MiuiHealthChecker
-import com.timetrace.companion.system.MiuiHealthSnapshot
+import com.timetrace.companion.system.SystemHealthChecker
+import com.timetrace.companion.system.SystemHealthSnapshot
 import com.timetrace.companion.ui.theme.AmberWarn
 import com.timetrace.companion.ui.theme.EmeraldOk
 import com.timetrace.companion.ui.theme.RoseError
@@ -50,7 +50,7 @@ import com.timetrace.companion.ui.theme.RoseError
 @Composable
 fun SettingsScreen(
     prefs: AppPrefsState,
-    health: MiuiHealthSnapshot,
+    health: SystemHealthSnapshot,
     onToggleKeepAlive: (Boolean) -> Unit,
     onToggleAllowHttpsCover: (Boolean) -> Unit,
     onSaveDeviceName: (String) -> Unit,
@@ -58,6 +58,8 @@ fun SettingsScreen(
     onCleanupCache: () -> Unit
 ) {
     val context = LocalContext.current
+    val rom = health.romProfile
+    val batteryStepNumber = if (rom.requiresAutostartStep) 5 else 4
     var nameInput by remember(prefs.deviceName) { mutableStateOf(prefs.deviceName) }
 
     LazyColumn(
@@ -71,10 +73,10 @@ fun SettingsScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(text = "MIUI 保活与权限体检", style = MaterialTheme.typography.titleMedium)
+                    Text(text = "权限与后台保活体检", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "确保小米系统下屏幕时长与听歌记录稳定采集",
+                        text = "当前识别系统：${rom.displayName} · 确保屏幕时长与听歌记录稳定采集",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -85,7 +87,7 @@ fun SettingsScreen(
                         desc = "用于重建应用前台活跃时长区间",
                         ok = health.hasUsageStats,
                         actionLabel = "去授权",
-                        onAction = { MiuiHealthChecker.openUsageAccessSettings(context) }
+                        onAction = { SystemHealthChecker.openUsageAccessSettings(context) }
                     )
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
@@ -94,18 +96,18 @@ fun SettingsScreen(
                         desc = "用于监听 QQ音乐 / Apple Music / Spotify 媒体会话",
                         ok = health.hasNotificationListener,
                         actionLabel = "去授权",
-                        onAction = { MiuiHealthChecker.openNotificationListenerSettings(context) }
+                        onAction = { SystemHealthChecker.openNotificationListenerSettings(context) }
                     )
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
                     if (health.needsRestrictedSettingsHint) {
                         HealthRow(
                             title = "3. 允许受限设置（Android 13+）",
-                            desc = "若 MIUI 侧载安装时上述开关置灰：进入应用信息右上角 ⋮ → 允许受限设置",
+                            desc = rom.restrictedSettingsDesc,
                             ok = health.restrictedSettingsPassed,
                             isWarnOnly = !health.restrictedSettingsPassed,
                             actionLabel = "应用信息",
-                            onAction = { MiuiHealthChecker.openAppDetailsSettings(context) }
+                            onAction = { SystemHealthChecker.openAppDetailsSettings(context) }
                         )
                     } else {
                         HealthRow(
@@ -118,35 +120,37 @@ fun SettingsScreen(
                     }
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-                    HealthRow(
-                        title = "4. MIUI 自启动管理",
-                        desc = "打开「自启动」开关后勾选下方确认",
-                        ok = health.autostartConfirmed,
-                        isWarnOnly = !health.autostartConfirmed,
-                        actionLabel = "去设置",
-                        onAction = { MiuiHealthChecker.openMiuiAutostartSettings(context) }
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(start = 26.dp)
-                    ) {
-                        Checkbox(
-                            checked = health.autostartConfirmed,
-                            onCheckedChange = onAutostartConfirmedChange
+                    if (rom.requiresAutostartStep) {
+                        HealthRow(
+                            title = "4. ${rom.autostartTitle}",
+                            desc = rom.autostartDesc,
+                            ok = health.autostartConfirmed,
+                            isWarnOnly = !health.autostartConfirmed,
+                            actionLabel = "去设置",
+                            onAction = { SystemHealthChecker.openAutostartSettings(context, rom.type) }
                         )
-                        Text(
-                            text = "我已在 MIUI 中开启自启动",
-                            style = MaterialTheme.typography.labelMedium
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 26.dp)
+                        ) {
+                            Checkbox(
+                                checked = health.autostartConfirmed,
+                                onCheckedChange = onAutostartConfirmedChange
+                            )
+                            Text(
+                                text = rom.autostartCheckboxLabel,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                     }
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
                     HealthRow(
-                        title = "5. 省电策略「无限制」与多任务加锁",
-                        desc = "关闭电池优化后，请在系统多任务界面长按 TimeTrace 卡片点击锁图标",
+                        title = "$batteryStepNumber. ${rom.batteryTitle}",
+                        desc = rom.batteryDesc,
                         ok = health.ignoringBatteryOptimizations,
                         actionLabel = "去设置",
-                        onAction = { MiuiHealthChecker.openBatteryOptimizationSettings(context) }
+                        onAction = { SystemHealthChecker.openBatteryOptimizationSettings(context, rom.type) }
                     )
                 }
             }
@@ -168,7 +172,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                             Text(text = "防杀后台常驻通知", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
                             Text(
-                                text = "默认关闭。开启后挂载低存在感静音通知，防止 MIUI 锁屏冻结。",
+                                text = "默认关闭。开启后挂载低存在感静音通知，降低系统锁屏清理或冻结后台的概率。",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -227,7 +231,7 @@ fun SettingsScreen(
                         Text("保存设备名称")
                     }
                     Text(
-                        text = "型号：${prefs.deviceModel}\n设备 ID：${prefs.deviceId}",
+                        text = "系统：${rom.displayName}（Android ${Build.VERSION.RELEASE}）\n型号：${prefs.deviceModel}\n设备 ID：${prefs.deviceId}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

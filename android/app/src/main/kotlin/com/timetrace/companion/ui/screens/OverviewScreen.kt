@@ -50,7 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.timetrace.companion.data.prefs.AppPrefsState
-import com.timetrace.companion.system.MiuiHealthSnapshot
+import com.timetrace.companion.system.SystemHealthSnapshot
 import com.timetrace.companion.ui.DayOption
 import com.timetrace.companion.ui.DayOverviewState
 import com.timetrace.companion.ui.components.AppIconImage
@@ -61,7 +61,7 @@ import com.timetrace.companion.ui.theme.RoseError
 @Composable
 fun OverviewScreen(
     prefs: AppPrefsState,
-    health: MiuiHealthSnapshot,
+    health: SystemHealthSnapshot,
     pendingCount: Int,
     isSyncing: Boolean,
     dayOptions: List<DayOption>,
@@ -192,7 +192,7 @@ fun OverviewScreen(
                         )
                         Spacer(Modifier.height(12.dp))
                         Button(onClick = onOpenSettingsTab) {
-                            Text("前往 MIUI 保活体检")
+                            Text("前往权限与保活体检")
                         }
                     }
                 }
@@ -382,7 +382,7 @@ private fun parseHexColor(hex: String): Color {
 @Composable
 private fun SyncStatusCard(
     prefs: AppPrefsState,
-    health: MiuiHealthSnapshot,
+    health: SystemHealthSnapshot,
     pendingCount: Int,
     isSyncing: Boolean,
     onSyncClick: () -> Unit,
@@ -484,7 +484,7 @@ private fun SyncStatusCard(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "检测到 ${health.issueCount} 项 MIUI 权限或保活待完善，点击处理",
+                            text = "检测到 ${health.issueCount} 项权限或保活设置待完善，点击处理",
                             style = MaterialTheme.typography.labelMedium,
                             color = RoseError
                         )
