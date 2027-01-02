@@ -26,6 +26,7 @@ import {
   shiftDateStr,
   toDateInputValue,
 } from "../utils/time";
+import { useRememberedDeviceId } from "../utils/deviceSelection";
 
 interface TimelinePageProps {
   onJumpToDelete: (preset: DeleteRangePreset) => void;
@@ -38,7 +39,7 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
   const todayStr = useMemo(() => toDateInputValue(new Date()), []);
   const [dateStr, setDateStr] = useState<string>(todayStr);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("all");
+  const [selectedDeviceId, setSelectedDeviceId] = useRememberedDeviceId("timeline");
   const [rawSegments, setRawSegments] = useState<TimelineSegment[]>([]);
   const [loading, setLoading] = useState(false);
   const [foldShort, setFoldShort] = useState(true); // Fold <3s fragments on frontend per spec
@@ -104,6 +105,9 @@ export function TimelinePage({ onJumpToDelete, onNotify }: TimelinePageProps) {
       if (reqId !== loadReqIdRef.current) return;
       setRawSegments(data);
       setDevices(devList);
+      if (devList.length > 0 && selectedDeviceId !== "all" && !devList.some((d) => d.id === selectedDeviceId)) {
+        setSelectedDeviceId("all");
+      }
     } catch (err) {
       if (reqId !== loadReqIdRef.current) return;
       onNotify(`加载时间轴失败：${String(err)}`, "error");

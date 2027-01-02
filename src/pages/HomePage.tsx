@@ -14,6 +14,7 @@ import {
   toDateInputValue,
 } from "../utils/time";
 import { escapeHtml, sanitizeHexColor } from "../utils/html";
+import { useRememberedDeviceId } from "../utils/deviceSelection";
 
 type RangeMode = "day" | "week" | "month" | "custom";
 type ChartMode = "category" | "app";
@@ -48,7 +49,7 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
   const [customEnd, setCustomEnd] = useState<string>(todayStr);
   const [chartMode, setChartMode] = useState<ChartMode>("category");
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("all");
+  const [selectedDeviceId, setSelectedDeviceId] = useRememberedDeviceId("home");
   const [stats, setStats] = useState<HomeStats | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -89,6 +90,9 @@ export function HomePage({ isDark, onNotify }: HomePageProps) {
       if (reqId !== loadReqIdRef.current) return;
       setStats(data);
       setDevices(devList);
+      if (devList.length > 0 && selectedDeviceId !== "all" && !devList.some((d) => d.id === selectedDeviceId)) {
+        setSelectedDeviceId("all");
+      }
     } catch (err) {
       if (reqId !== loadReqIdRef.current) return;
       onNotify(`加载统计数据失败：${String(err)}`, "error");

@@ -16,6 +16,7 @@ import { api } from "../api";
 import { AppIcon } from "../components/AppIcon";
 import type { AppInfo, Category, DeviceInfo } from "../types";
 import { formatDuration } from "../utils/time";
+import { useRememberedDeviceId } from "../utils/deviceSelection";
 
 interface CategoriesPageProps {
   onNotify: (msg: string, type?: "info" | "error") => void;
@@ -40,7 +41,7 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
   const [categories, setCategories] = useState<Category[]>([]);
   const [apps, setApps] = useState<AppInfo[]>([]);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("all");
+  const [selectedDeviceId, setSelectedDeviceId] = useRememberedDeviceId("categories");
   const [loading, setLoading] = useState(false);
 
   // Filter: "all" | categoryId
@@ -78,7 +79,7 @@ export function CategoriesPage({ onNotify }: CategoriesPageProps) {
       setCategories(catList);
       setApps(appList);
       setDevices(devList);
-      if (selectedDeviceId !== "all" && !devList.some((d) => d.id === selectedDeviceId)) {
+      if (devList.length > 0 && selectedDeviceId !== "all" && !devList.some((d) => d.id === selectedDeviceId)) {
         setSelectedDeviceId("all");
       }
     } catch (err) {
